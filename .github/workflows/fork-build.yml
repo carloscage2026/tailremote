@@ -86,7 +86,7 @@ jobs:
   build-macos-intel:
     name: Build macOS x86_64 (unsigned)
     needs: meta
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
@@ -246,7 +246,7 @@ jobs:
           {
             echo "Fork build of TailRemote ${VERSION} for Intel Macs (macOS 13+, x86_64 only)."
             echo
-            echo "Built from upstream main (LewisOrton/tailremote) without waiting for an upstream release:"
+            echo "Built from this fork's main (tracking LewisOrton/tailremote main) without waiting for an upstream release:"
             echo "  commit ${UPSTREAM_SHA}"
             echo "  fork tag ${TAG}"
             echo
