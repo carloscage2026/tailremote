@@ -1,0 +1,267 @@
+name: Fork Build (Intel macOS)
+
+# Builds an unsigned Intel (x86_64) macOS host from the fork's main,
+# which tracks upstream main via fork-sync.yml. No Windows builds.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish a fork prerelease (false = artifacts only)'
+        type: boolean
+        default: true
+  repository_dispatch:
+    types: [fork-upstream-sync]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  ESBUILD_VERSION: '0.28.2'
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      base_version: ${{ steps.v.outputs.base_version }}
+      upstream_sha: ${{ steps.v.outputs.upstream_sha }}
+      upstream_short: ${{ steps.v.outputs.upstream_short }}
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - id: v
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Version base: upstream's latest published release tag. The
+          # in-tree defaults (Info.plist / CMakeLists.txt) are stale (2.0.0)
+          # because upstream only stamps the real version at release time.
+          BASE=""
+          TAG_NAME="$(gh api repos/LewisOrton/tailremote/releases/latest --jq .tag_name 2>/dev/null || true)"
+          if [[ -n "$TAG_NAME" ]]; then
+            BASE="${TAG_NAME#v}"
+          else
+            TAG_NAME="$(gh api 'repos/LewisOrton/tailremote/tags?per_page=1' --jq '.[0].name' 2>/dev/null || true)"
+            BASE="${TAG_NAME#v}"
+          fi
+          if [[ -z "$BASE" ]]; then
+            BASE="2.0.0"
+          fi
+
+          SHA="${GITHUB_SHA}"
+          SHORT="${SHA:0:7}"
+          DATE="$(date -u +%Y%m%d)"
+          TAG="fork-${DATE}-${SHORT}"
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            TAG="${TAG}-run${GITHUB_RUN_NUMBER}"
+          fi
+
+          # Plain pushes (e.g. CI-only edits) produce artifacts only.
+          # Sync-triggered (workflow_dispatch / repository_dispatch) runs publish.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            PUBLISH="${INPUT_PUBLISH:-true}"
+          elif [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
+            PUBLISH="true"
+          else
+            PUBLISH="false"
+          fi
+
+          echo "base_version=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${SHORT}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASE} tag=${TAG} publish=${PUBLISH} sha=${SHA}"
+
+  build-macos-intel:
+    name: Build macOS x86_64 (unsigned)
+    needs: meta
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ARCH: x86_64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select newest stable Xcode
+        id: xcode
+        run: |
+          BEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -n 1 || true)
+          if [[ -n "$BEST" && -d "$BEST/Contents/Developer" ]]; then
+            sudo xcode-select -s "$BEST/Contents/Developer"
+          fi
+          xcodebuild -version
+          swiftc --version
+          VER=$(xcodebuild -version | tr '\n' '-' | tr -cs 'A-Za-z0-9._-' '_')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Set macOS bundle version
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.meta.outputs.base_version }}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.meta.outputs.base_version }}" macos/Packaging/Info.plist
+
+      - name: Cache Mbed TLS (macOS x86_64)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tailrtc/.deps/mbedtls-min
+          key: mbedtls-macos-x86_64-fork-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
+
+      - name: Install xz and pinned esbuild
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install xz
+          python3 -m venv "$RUNNER_TEMP/packaging-python"
+          "$RUNNER_TEMP/packaging-python/bin/pip" install zopfli==0.2.3.post1
+          echo "$RUNNER_TEMP/packaging-python/bin" >> "$GITHUB_PATH"
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/darwin-arm64/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+
+      - name: Build Mbed TLS and Intel macOS app (ad-hoc signed)
+        env:
+          SIGN_IDENTITY: '-'
+        run: |
+          export ARCH=x86_64
+          ./tailrtc/scripts/build_mbedtls_min.sh
+          ./macos/build.sh --release
+
+      - name: Verify Intel binary
+        run: |
+          BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
+          file "$BIN"
+          lipo -info "$BIN"
+          if ! lipo -info "$BIN" | grep -q 'x86_64'; then
+            echo "::error::Binary is not x86_64: $(lipo -info "$BIN")"
+            exit 1
+          fi
+          if lipo -info "$BIN" | grep -q 'arm64'; then
+            echo "::error::Binary unexpectedly contains arm64: $(lipo -info "$BIN")"
+            exit 1
+          fi
+          codesign --verify --deep --strict macos/.build/TailRemote.app
+
+      - name: Install Rosetta (for smoke test)
+        continue-on-error: true
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: Headless launch smoke test under Rosetta (best effort)
+        continue-on-error: true
+        run: |
+          BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
+          LOG="${RUNNER_TEMP:-/tmp}/tailremote-smoke.log"
+          "$BIN" --headless >"$LOG" 2>&1 &
+          PID=$!
+          sleep 3
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "Headless launch smoke passed under Rosetta."
+            kill -TERM "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+          else
+            echo "::warning::Headless launch exited early under Rosetta; continuing (see log)."
+            cat "$LOG" || true
+          fi
+
+      - name: Package unsigned Intel dmg and zip
+        run: |
+          set -euo pipefail
+          V="${{ needs.meta.outputs.base_version }}"
+          APP="macos/.build/TailRemote.app"
+          DIST="macos/dist"
+          mkdir -p "$DIST"
+          rm -f "$DIST"/TailRemote-${V}-x86_64.dmg "$DIST"/TailRemote-${V}-x86_64.zip
+          STAGING="$(mktemp -d)"
+          cp -R "$APP" "$STAGING/TailRemote.app"
+          ln -s /Applications "$STAGING/Applications"
+          DMG="$DIST/TailRemote-${V}-x86_64.dmg"
+          hdiutil create -volname "TailRemote" -srcfolder "$STAGING" -fs HFS+ -fsargs "-c c=64,a=16,e=16" -layout NONE -ov -format ULMO "$DMG" >/dev/null
+          rm -rf "$STAGING"
+          codesign --force --sign - "$DMG"
+          codesign --verify --strict "$DMG"
+          hdiutil verify "$DMG" >/dev/null
+          ZIP="$DIST/TailRemote-${V}-x86_64.zip"
+          ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
+          unzip -t "$ZIP" >/dev/null
+          ls -lh "$DIST"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-x86_64-fork
+          if-no-files-found: error
+          path: |
+            macos/dist/TailRemote-${{ needs.meta.outputs.base_version }}-x86_64.dmg
+            macos/dist/TailRemote-${{ needs.meta.outputs.base_version }}-x86_64.zip
+
+  publish:
+    name: Publish fork prerelease
+    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, build-macos-intel]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-x86_64-fork
+          path: release-artifacts
+
+      - name: Prepare latest aliases and SHA-256 checksums
+        run: |
+          mkdir -p latest-aliases
+          V="${{ needs.meta.outputs.base_version }}"
+          cp "release-artifacts/TailRemote-${V}-x86_64.dmg" "latest-aliases/TailRemote-x86_64.dmg"
+          cp "release-artifacts/TailRemote-${V}-x86_64.zip" "latest-aliases/TailRemote-x86_64.zip"
+          (cd release-artifacts && sha256sum TailRemote-* > SHA256SUMS.txt)
+          (cd latest-aliases && for f in TailRemote-*; do sha256sum "$f" > "${f}.sha256"; done)
+          ls -la release-artifacts latest-aliases
+
+      - name: Create or update GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.base_version }}
+          UPSTREAM_SHA: ${{ needs.meta.outputs.upstream_sha }}
+        run: |
+          {
+            echo "Fork build of TailRemote ${VERSION} for Intel Macs (macOS 13+, x86_64 only)."
+            echo
+            echo "Built from upstream main (LewisOrton/tailremote) without waiting for an upstream release:"
+            echo "  commit ${UPSTREAM_SHA}"
+            echo "  fork tag ${TAG}"
+            echo
+            echo "**Unsigned / ad-hoc signed, not notarized.** On first launch, right-click the app and choose Open (or run \`xattr -dr com.apple.quarantine /Applications/TailRemote.app\`)."
+            echo
+            echo "No Windows build is produced by this fork."
+          } > release-notes.txt
+
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "${GITHUB_REPOSITORY}" release-artifacts/* latest-aliases/* --clobber
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --prerelease --title "TailRemote ${VERSION} fork-nightly ${TAG}" --notes-file release-notes.txt
+          else
+            gh release create "$TAG" -R "${GITHUB_REPOSITORY}" release-artifacts/* latest-aliases/* \
+              --title "TailRemote ${VERSION} fork-nightly ${TAG}" \
+              --target "${UPSTREAM_SHA}" \
+              --notes-file release-notes.txt \
+              --prerelease
+          fi
