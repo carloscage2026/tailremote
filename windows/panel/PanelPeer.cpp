@@ -133,7 +133,10 @@ std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
         if (peer.latencyMs) {
             sub += L" \u00B7 " + std::to_wstring(*peer.latencyMs) + L" ms";
         }
-        if (isRelayed) {
+        if (!stalePeers && peer.networkPath == "wireguard") {
+        if (!sub.empty()) sub += L" \u00B7 ";
+        sub += L"WireGuard";
+    } else if (isRelayed) {
             sub += L" \u00B7 " + wide(relayTagOut);
         } else if (isPeerRelay) {
             sub += L" \u00B7 Peer relay";
@@ -143,7 +146,10 @@ std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
     if (peer.latencyMs) {
         sub = std::to_wstring(*peer.latencyMs) + L" ms";
     }
-    if (isRelayed) {
+    if (!stalePeers && peer.networkPath == "wireguard") {
+        if (!sub.empty()) sub += L" \u00B7 ";
+        sub += L"WireGuard";
+    } else if (isRelayed) {
         if (!sub.empty()) sub += L" \u00B7 ";
         sub += wide(relayTagOut);
     } else if (isPeerRelay) {

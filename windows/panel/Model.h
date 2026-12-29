@@ -28,6 +28,10 @@ struct Peer {
 struct DirectAddress {
     std::wstring label, url, shareUrl, qrUrl;
 };
+struct WgPeerRow {
+    std::wstring name, publicKey, endpoint, targetIp, gatewayUrl;
+    bool connected = false;
+};
 struct Snapshot {
     std::wstring name, networkError, url;
     int displays = 0, connections = 0;
@@ -36,6 +40,11 @@ struct Snapshot {
     int directPort = 7444;
     std::wstring directError;
     std::vector<DirectAddress> directAddresses;
+    bool wgEnabled = false;
+    bool wgListening = false;
+    std::wstring wgAddress, wgPublicKey, wgError;
+    int wgListenPort = 51820;
+    std::vector<WgPeerRow> wgPeers;
     std::string language = tv::i18n::detectSystemLanguage();
     std::string deviceType = tv::deviceType();
     std::string skippedUpdateVersion;
@@ -161,6 +170,25 @@ inline Snapshot fetch(std::optional<bool> setting) {
             });
         });
     }
+    if (auto w = status["wireguard"]; w.isObject()) {
+        s.wgEnabled = w.boolean("enabled", false);
+        s.wgListening = w.boolean("listening", false);
+        s.wgAddress = wide(w.str("address"));
+        s.wgPublicKey = wide(w.str("publicKey"));
+        s.wgListenPort = w.i32("listenPort", 51820);
+        s.wgError = wide(w.str("error"));
+        w["peers"].forEachArray([&](tv::JsonVal p) {
+            if (!p.isObject()) return;
+            s.wgPeers.push_back({
+                wide(p.str("name")),
+                wide(p.str("publicKey")),
+                wide(p.str("endpoint")),
+                wide(p.str("targetIp")),
+                wide(p.str("gatewayUrl")),
+                p.boolean("connected", false),
+            });
+        });
+    }
     if (auto u = status["update"]; u.isObject()) {
         s.updateCurrent = u.str("current");
         s.updateState = u.str("state", "idle");
@@ -182,6 +210,34 @@ inline std::optional<std::wstring> updateDirect(const std::string &payload) {
     if (!request(conn, L"/api/direct", payload, &err))
         return wide(err.empty() ? "host request failed" : err);
     return std::nullopt;
+}
+inline std::optional<std::wstring> updateWireGuard(const std::string &payload) {
+    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 3000, 10000);
+    if (!conn) return L"Host unavailable";
+    tv::http::RequestOptions opts;
+    opts.method = L"POST";
+    opts.path = L"/api/wireguard";
+    const std::wstring hdrs = jsonHeaders();
+    opts.headers = hdrs.c_str();
+    opts.body = payload;
+    opts.maxBytes = 256 * 1024;
+    auto resp = conn.send(opts);
+    if (!resp.transportOk) return L"Host unavailable";
+    if (resp.status == 200) return std::nullopt;
+    auto doc = tv::JsonDoc::parse(resp.body);
+    if (doc.isObject() && !doc.root().str("error").empty()) return wide(doc.root().str("error"));
+    return L"Could not update WireGuard settings";
+}
+inline std::string fetchWireGuardConf(bool includePrivate) {
+    const std::wstring hdrs = originHeader();
+    tv::http::RequestOptions opts;
+    opts.method = L"GET";
+    opts.path = includePrivate ? L"/api/wireguard/export?includePrivate=1" : L"/api/wireguard/export";
+    opts.headers = hdrs.c_str();
+    opts.maxBytes = 256 * 1024;
+    auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 5000);
+    if (!resp.transportOk || resp.status != 200) return {};
+    return resp.body;
 }
 inline std::optional<tv::JsonDoc> fetchHostUpdateState() {
     auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 1500, 1500, 1500, 3000);

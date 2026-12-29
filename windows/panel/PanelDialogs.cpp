@@ -1,4 +1,5 @@
 #include "PanelState.h"
+#include <commdlg.h>
 #include <cwchar>
 #include <thread>
 
@@ -624,6 +625,238 @@ void startUpdateInstall() {
         if (PostMessageW(owner, updateApplied, 0, (LPARAM)result.get()))
             result.release();
     }).detach();
+}
+
+// --- WireGuard .conf Configuration Dialog ---
+
+namespace {
+std::wstring normalizeCrLf(std::string_view utf8Text) {
+    std::string out;
+    out.reserve(utf8Text.size() + 32);
+    for (size_t i = 0; i < utf8Text.size(); ++i) {
+        if (utf8Text[i] == '\n' && (i == 0 || utf8Text[i - 1] != '\r')) {
+            out.push_back('\r');
+        }
+        out.push_back(utf8Text[i]);
+    }
+    return tv::i18n::toWide(out);
+}
+
+bool readWgTextFile(const wchar_t *path, std::string &out) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 256 * 1024) {
+        CloseHandle(f);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    bool ok = ReadFile(f, out.data(), static_cast<DWORD>(out.size()), &got, nullptr) && got == out.size();
+    CloseHandle(f);
+    if (!ok) out.clear();
+    return ok;
+}
+
+bool writeWgTextFile(const wchar_t *path, const std::string &text) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
+    CloseHandle(f);
+    return ok;
+}
+
+void layoutWgDialog(HWND w) {
+    RECT rc{};
+    GetClientRect(w, &rc);
+    int cw = std::max(1L, rc.right);
+    int ch = std::max(1L, rc.bottom);
+    auto dpx = [](int n) { return MulDiv(n, theme.dpi, 96); };
+    int pad = dpx(14);
+    int btnH = dpx(30);
+    int btnRowY = ch - pad - btnH;
+    int editH = std::max(dpx(120), btnRowY - pad * 2 - dpx(24));
+    if (dialogs.wgEdit) {
+        MoveWindow(dialogs.wgEdit, pad, pad + dpx(24), cw - pad * 2, editH, TRUE);
+    }
+    if (HWND h = GetDlgItem(w, WgDlgImport)) MoveWindow(h, pad, btnRowY, dpx(96), btnH, TRUE);
+    if (HWND h = GetDlgItem(w, WgDlgExport)) MoveWindow(h, pad + dpx(104), btnRowY, dpx(96), btnH, TRUE);
+    if (HWND h = GetDlgItem(w, WgDlgGenKey)) MoveWindow(h, pad + dpx(208), btnRowY, dpx(90), btnH, TRUE);
+    if (dialogs.wgCancelBtn) MoveWindow(dialogs.wgCancelBtn, cw - pad - dpx(78), btnRowY, dpx(78), btnH, TRUE);
+    if (dialogs.wgSaveBtn) MoveWindow(dialogs.wgSaveBtn, cw - pad - dpx(184), btnRowY, dpx(98), btnH, TRUE);
+}
+} // namespace
+
+LRESULT CALLBACK wgProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
+    switch (msg) {
+    case WM_CREATE: {
+        applyPopoverDwmStyle(w);
+        auto dpx = [](int n) { return MulDiv(n, theme.dpi, 96); };
+        dialogs.wgUiFont = CreateFontW(-dpx(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH,
+                                       L"Segoe UI");
+        dialogs.wgMonoFont = CreateFontW(-dpx(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH,
+                                         L"Consolas");
+        CreateWindowExW(0, L"STATIC",
+                        wgText(model.language,
+                               L"Standard WireGuard .conf (app-only userspace tunnel):",
+                               L"标准 WireGuard .conf 配置（仅本应用走用户态隧道）：",
+                               L"標準 WireGuard .conf 設定（僅本應用走用戶態隧道）："),
+                        WS_CHILD | WS_VISIBLE, dpx(14), dpx(10), dpx(490), dpx(20), w, nullptr,
+                        GetModuleHandleW(nullptr), nullptr);
+        dialogs.wgEdit = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL |
+                ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN,
+            0, 0, 100, 100, w, reinterpret_cast<HMENU>(WgDlgEdit), GetModuleHandleW(nullptr), nullptr);
+        CreateWindowExW(0, L"BUTTON", wgText(model.language, L"Import .conf\u2026", L"导入 .conf\u2026", L"匯入 .conf\u2026"),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, w,
+                        reinterpret_cast<HMENU>(WgDlgImport), GetModuleHandleW(nullptr), nullptr);
+        CreateWindowExW(0, L"BUTTON", wgText(model.language, L"Export .conf\u2026", L"导出 .conf\u2026", L"匯出 .conf\u2026"),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, w,
+                        reinterpret_cast<HMENU>(WgDlgExport), GetModuleHandleW(nullptr), nullptr);
+        CreateWindowExW(0, L"BUTTON", wgText(model.language, L"New Keys", L"生成新密钥", L"生成新金鑰"),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, w,
+                        reinterpret_cast<HMENU>(WgDlgGenKey), GetModuleHandleW(nullptr), nullptr);
+        dialogs.wgSaveBtn = CreateWindowExW(
+            0, L"BUTTON", wgText(model.language, L"Save & Apply", L"保存并启用", L"儲存並啟用"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 0, 0, w,
+            reinterpret_cast<HMENU>(WgDlgSave), GetModuleHandleW(nullptr), nullptr);
+        dialogs.wgCancelBtn = CreateWindowExW(
+            0, L"BUTTON", wgText(model.language, L"Cancel", L"取消", L"取消"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, w,
+            reinterpret_cast<HMENU>(WgDlgCancel), GetModuleHandleW(nullptr), nullptr);
+        if (dialogs.wgUiFont) {
+            for (HWND child = GetWindow(w, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(dialogs.wgUiFont), TRUE);
+            }
+        }
+        if (dialogs.wgMonoFont && dialogs.wgEdit) {
+            SendMessageW(dialogs.wgEdit, WM_SETFONT, reinterpret_cast<WPARAM>(dialogs.wgMonoFont), TRUE);
+        }
+        std::string conf = panel::fetchWireGuardConf(true);
+        if (conf.empty()) {
+            conf = "[Interface]\nAddress = 10.77.0.1/24\nListenPort = 51820\nMTU = 1380\n";
+        }
+        SetWindowTextW(dialogs.wgEdit, normalizeCrLf(conf).c_str());
+        layoutWgDialog(w);
+        return 0;
+    }
+    case WM_SIZE:
+        layoutWgDialog(w);
+        return 0;
+    case WM_COMMAND: {
+        WORD id = LOWORD(a);
+        if (id == WgDlgCancel) {
+            DestroyWindow(w);
+            return 0;
+        }
+        if (id == WgDlgImport) {
+            wchar_t path[MAX_PATH]{};
+            OPENFILENAMEW ofn{sizeof(ofn)};
+            ofn.hwndOwner = w;
+            ofn.lpstrFilter = L"WireGuard Config (*.conf)\0*.conf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = path;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&ofn)) {
+                std::string text;
+                if (readWgTextFile(path, text)) {
+                    SetWindowTextW(dialogs.wgEdit, normalizeCrLf(text).c_str());
+                } else {
+                    MessageBoxW(w, L"Could not read selected .conf file.", L"WireGuard", MB_ICONWARNING);
+                }
+            }
+            return 0;
+        }
+        if (id == WgDlgExport) {
+            wchar_t path[MAX_PATH] = L"tailremote-wg.conf";
+            OPENFILENAMEW ofn{sizeof(ofn)};
+            ofn.hwndOwner = w;
+            ofn.lpstrFilter = L"WireGuard Config (*.conf)\0*.conf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = path;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrDefExt = L"conf";
+            ofn.Flags = OFN_OVERWRITEPROMPT;
+            if (GetSaveFileNameW(&ofn)) {
+                std::string text = tv::i18n::toUtf8(getText(dialogs.wgEdit));
+                if (!writeWgTextFile(path, text)) {
+                    MessageBoxW(w, L"Could not write .conf file.", L"WireGuard", MB_ICONWARNING);
+                }
+            }
+            return 0;
+        }
+        if (id == WgDlgGenKey) {
+            auto doc = tv::MutJsonDoc::object();
+            doc.root().set("generateKeys", true);
+            auto err = panel::updateWireGuard(doc.dump());
+            if (err) {
+                MessageBoxW(w, err->c_str(), L"WireGuard", MB_ICONWARNING);
+            } else {
+                std::string conf = panel::fetchWireGuardConf(true);
+                if (!conf.empty()) SetWindowTextW(dialogs.wgEdit, normalizeCrLf(conf).c_str());
+                refresh();
+            }
+            return 0;
+        }
+        if (id == WgDlgSave) {
+            std::string confText = tv::i18n::toUtf8(getText(dialogs.wgEdit));
+            auto doc = tv::MutJsonDoc::object();
+            doc.root().set("importConf", confText).set("enabled", true);
+            auto err = panel::updateWireGuard(doc.dump());
+            if (err) {
+                MessageBoxW(w, err->c_str(), L"WireGuard", MB_ICONWARNING);
+                return 0;
+            }
+            DestroyWindow(w);
+            refresh();
+            beginDiscovery(true);
+            return 0;
+        }
+        break;
+    }
+    case WM_DESTROY:
+        if (dialogs.wgUiFont) {
+            DeleteObject(dialogs.wgUiFont);
+            dialogs.wgUiFont = nullptr;
+        }
+        if (dialogs.wgMonoFont) {
+            DeleteObject(dialogs.wgMonoFont);
+            dialogs.wgMonoFont = nullptr;
+        }
+        dialogs.wgWindow = nullptr;
+        dialogs.wgEdit = nullptr;
+        dialogs.wgSaveBtn = nullptr;
+        dialogs.wgCancelBtn = nullptr;
+        dialogs.wgBusy = false;
+        return 0;
+    }
+    return DefWindowProcW(w, msg, a, b);
+}
+
+void openWgConfigDialog() {
+    if (dialogs.wgWindow && IsWindow(dialogs.wgWindow)) {
+        SetForegroundWindow(dialogs.wgWindow);
+        return;
+    }
+    auto dpx = [](int n) { return MulDiv(n, theme.dpi, 96); };
+    int dw = dpx(560);
+    int dh = dpx(440);
+    RECT owner{};
+    GetWindowRect(window, &owner);
+    int x = owner.left + ((owner.right - owner.left) - dw) / 2;
+    int y = owner.top + ((owner.bottom - owner.top) - dh) / 2;
+    dialogs.wgWindow = CreateWindowExW(
+        0, wgClass,
+        wgText(model.language, L"WireGuard Configuration", L"WireGuard 配置", L"WireGuard 設定"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+        x, y, dw, dh, window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (dialogs.wgWindow) {
+        ShowWindow(dialogs.wgWindow, SW_SHOW);
+        UpdateWindow(dialogs.wgWindow);
+    }
 }
 
 } // namespace panel_ui

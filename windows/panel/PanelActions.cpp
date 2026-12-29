@@ -227,6 +227,8 @@ void copyTextToClipboard(const std::wstring &text, UINT timerId, UINT durationMs
                         tsAiCopied = true;
                     if (timerId == 13)
                         dirAiCopied = true;
+                    if (timerId == 15)
+                        wgPubCopied = true;
                     if (timerId) {
                         SetTimer(window, timerId, durationMs, nullptr);
                         render();
@@ -337,11 +339,21 @@ void sendDirectAction(std::string payload) {
     }).detach();
 }
 
+void sendWireGuardAction(std::string payload) {
+    HWND owner = window;
+    std::thread([owner, payload = std::move(payload)] {
+        auto err = updateWireGuard(payload);
+        auto *ptr = err ? new std::wstring(*err) : nullptr;
+        if (!PostMessageW(owner, wgDone, 0, (LPARAM)ptr))
+            delete ptr;
+    }).detach();
+}
+
 
 void beginDiscovery(bool background) {
     if (discovering || IsIconic(window))
         return;
-    if (background && model.url.empty() && model.directEnabled)
+    if (background && model.url.empty() && model.directEnabled && !model.wgEnabled)
         return;
     discovering = true;
     auto owner = window;
@@ -422,7 +434,9 @@ void connectPeer(size_t i) {
         armCooldown(600);
         return;
     }
-    auto url = L"https://" + peers[i].dns + L":7443";
+    std::wstring url = (peers[i].networkPath == "wireguard" && !peers[i].url.empty())
+        ? peers[i].url
+        : (L"https://" + peers[i].dns + L":7443");
     if (openUrl(url, /*appMode=*/true)) {
         armCooldown(3000);
     } else {
@@ -556,8 +570,11 @@ void activate(int id) {
         return;
     }
     case TabTailscale:
-    case TabDirect: {
-        ShareTab next = id == TabDirect ? ShareTab::Direct : ShareTab::Tailscale;
+    case TabDirect:
+    case TabWireGuard: {
+        ShareTab next = id == TabWireGuard ? ShareTab::WireGuard
+                      : id == TabDirect    ? ShareTab::Direct
+                                           : ShareTab::Tailscale;
         if (shareTab != next) {
             shareTab = next;
             saveShareTab(shareTab);
@@ -565,6 +582,25 @@ void activate(int id) {
                 DestroyWindow(portWindow);
             render();
         }
+        return;
+    }
+    case WgToggle: {
+        model.wgEnabled = !model.wgEnabled;
+        model.wgError.clear();
+        render();
+        auto doc = tv::MutJsonDoc::object();
+        doc.root().set("enabled", model.wgEnabled);
+        sendWireGuardAction(doc.dump());
+        return;
+    }
+    case WgCopyPubKeyBtn: {
+        if (!model.wgPublicKey.empty()) {
+            copyTextToClipboard(model.wgPublicKey, 15, 1600);
+        }
+        return;
+    }
+    case WgConfigBtn: {
+        openWgConfigDialog();
         return;
     }
     case DirToggle: {

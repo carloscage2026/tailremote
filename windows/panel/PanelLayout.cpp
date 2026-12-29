@@ -65,16 +65,19 @@ ShareTab loadShareTab() {
     wchar_t buf[32]{};
     DWORD sz = sizeof buf;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\TailRemote", L"ShareTab", RRF_RT_REG_SZ, nullptr, buf, &sz) ==
-            ERROR_SUCCESS &&
-        _wcsicmp(buf, L"direct") == 0)
-        return ShareTab::Direct;
+        ERROR_SUCCESS) {
+        if (_wcsicmp(buf, L"direct") == 0) return ShareTab::Direct;
+        if (_wcsicmp(buf, L"wireguard") == 0) return ShareTab::WireGuard;
+    }
     return ShareTab::Tailscale;
 }
 
 void saveShareTab(ShareTab tab) {
     if (panel::isIsolated())
         return;
-    const wchar_t *val = tab == ShareTab::Direct ? L"direct" : L"tailscale";
+    const wchar_t *val = tab == ShareTab::WireGuard ? L"wireguard"
+                       : tab == ShareTab::Direct    ? L"direct"
+                                                    : L"tailscale";
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\TailRemote", L"ShareTab", REG_SZ, val,
                     DWORD((wcslen(val) + 1) * sizeof(wchar_t)));
 }
@@ -176,6 +179,11 @@ float desiredCardHeight() {
         }
         return (isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f;
     }
+    if (shareTab == ShareTab::WireGuard) {
+        if (model.wgEnabled)
+            return model.wgError.empty() ? 142.0f : 162.0f;
+        return 72.0f;
+    }
     if (model.directEnabled)
         return model.directError.empty() ? 182.0f : 224.0f;
     return model.directError.empty() ? 72.0f : 114.0f;
@@ -222,7 +230,10 @@ void startCardAnimation() {
         layout();
     }
     float targetT = model.directEnabled ? 1.0f : 0.0f;
-    bool needAnim = std::fabs(tabAnim - (shareTab == ShareTab::Direct ? 1.f : 0.f)) >= 0.01f || std::fabs(targetCardH - currentCardH) >= 0.5f || std::fabs(targetT - toggleAnim) >= 0.01f;
+    float targetWgT = model.wgEnabled ? 1.0f : 0.0f;
+    float tabTarget = shareTab == ShareTab::WireGuard ? 2.f : (shareTab == ShareTab::Direct ? 1.f : 0.f);
+    bool needAnim = std::fabs(tabAnim - tabTarget) >= 0.01f || std::fabs(targetCardH - currentCardH) >= 0.5f ||
+                    std::fabs(targetT - toggleAnim) >= 0.01f || std::fabs(targetWgT - wgToggleAnim) >= 0.01f;
     if (window && needAnim) {
         if (animQpcFreq.QuadPart == 0)
             QueryPerformanceFrequency(&animQpcFreq);
@@ -231,6 +242,8 @@ void startCardAnimation() {
     } else {
         currentCardH = targetCardH;
         toggleAnim = targetT;
+        wgToggleAnim = targetWgT;
+        tabAnim = tabTarget;
         if (window)
             KillTimer(window, 7);
     }
@@ -266,16 +279,17 @@ void layout() {
     height = std::max(380, MulDiv(r.bottom, 9600, dpi * textScale));
     scrollY = std::clamp(scrollY, 0, maxContentScroll());
 
-    // Fixed header: Left status | Center segmented Tailscale/LAN tabs | Right minimize & close
-    constexpr int kSegW = 178, kSegH = 26;
+    // Fixed header: Left status | Center segmented Tailscale/LAN/WireGuard tabs | Right minimize & close
+    constexpr int kSegW = 256, kSegH = 26;
     constexpr int statusX = 16;
     int segX = (width - kSegW) / 2;
     float stateTw = measureTextWidth(controls[StatusLabel].text, fmtSemiBold.Get()) / (float(dpi * textScale) / 9600.0f);
-    int maxStateW = std::max(68, segX - statusX - 10);
-    int statePillW = std::clamp(int(std::ceil(stateTw)) + 34, 68, std::min(compact() ? 104 : 124, maxStateW));
+    int maxStateW = std::max(60, segX - statusX - 8);
+    int statePillW = std::clamp(int(std::ceil(stateTw)) + 30, 60, std::min(compact() ? 92 : 112, maxStateW));
     put(StatusLabel, statusX, 12, statePillW, 25);
-    put(TabTailscale, segX + 2, 13, 86, kSegH - 4);
-    put(TabDirect, segX + 90, 13, 86, kSegH - 4);
+    put(TabTailscale, segX + 2, 13, 84, kSegH - 4);
+    put(TabDirect, segX + 86, 13, 84, kSegH - 4);
+    put(TabWireGuard, segX + 170, 13, 84, kSegH - 4);
     put(WinMinBtn, width - 82, 8, 36, 32);
     put(WinCloseBtn, width - 44, 8, 36, 32);
 
@@ -328,6 +342,15 @@ void layout() {
     putScrollable(DirResetBtn, 160, cardTop + 127 + dirErrShift, 34, 30);
     putScrollable(DirQrBtn, width - 36 - 88, cardTop + 78 + dirErrShift, 88, 88);
 
+    // Built-in WireGuard card controls
+    putScrollable(WgTitle, 36, cardTop + 14, width - 122, 21);
+    putScrollable(WgToggle, width - 36 - 38, cardTop + 22, 38, 22);
+    putScrollable(WgSubtitle, 36, cardTop + 37, width - 122, 18);
+    const int wgPubShift = model.wgError.empty() ? 0 : 18;
+    putScrollable(WgPubKeyLabel, 36, cardTop + 72 + wgPubShift, width - 72, 18);
+    putScrollable(WgCopyPubKeyBtn, 36, cardTop + 98 + wgPubShift, 132, 30);
+    putScrollable(WgConfigBtn, 176, cardTop + 98 + wgPubShift, 138, 30);
+
     layoutDevices();
 
     // Fixed footer: measure checkbox widths dynamically for right alignment.
@@ -375,6 +398,9 @@ struct RenderCache {
     ShareTab shareTab = ShareTab::Tailscale;
     bool tsActive = false;
     bool dirActive = false;
+    bool wgActive = false;
+    bool wgEnabled = false;
+    bool wgError = false;
     bool directError = false;
     bool directEnabled = false;
     bool errHint = false;
@@ -568,19 +594,75 @@ void render(bool forceLayout) {
         invalidateControl(DirToggle);
     }
 
+    const bool showWg = (shareTab == ShareTab::WireGuard);
+    const bool showWgExpanded = showWg && model.wgEnabled;
+    const bool hasWgErr = !model.wgError.empty();
+    set(WgTitle, wgText(model.language, L"Built-in WireGuard", L"内置 WireGuard", L"內建 WireGuard"));
+    std::wstring wgSub;
+    if (hasWgErr) {
+        wgSub = model.wgError;
+    } else if (model.wgEnabled) {
+        size_t connCount = 0;
+        for (const auto &p : model.wgPeers) {
+            if (p.connected) ++connCount;
+        }
+        wgSub = (model.wgAddress.empty() ? L"10.77.0.1/24" : model.wgAddress) +
+                L" \u00B7 UDP " + std::to_wstring(model.wgListenPort) +
+                L" \u00B7 " + std::to_wstring(connCount) + L"/" + std::to_wstring(model.wgPeers.size()) +
+                wgText(model.language, L" peers", L" 节点", L" 節點");
+    } else {
+        wgSub = wgText(model.language,
+                       L"App-only userspace WireGuard mesh (no driver)",
+                       L"仅本应用走用户态 WireGuard 组网（无需虚拟网卡）",
+                       L"僅本應用走用戶態 WireGuard 組網（無需虛擬網卡）");
+    }
+    set(WgSubtitle, wgSub);
+    std::wstring pubDisp = model.wgPublicKey.empty()
+        ? wgText(model.language, L"Public key will be generated automatically", L"启用后自动生成公钥", L"啟用後自動生成公鑰")
+        : (wgText(model.language, L"Public Key: ", L"公钥: ", L"公鑰: ") +
+           (model.wgPublicKey.size() > 26 ? model.wgPublicKey.substr(0, 26) + L"\u2026" : model.wgPublicKey));
+    set(WgPubKeyLabel, pubDisp);
+    set(WgCopyPubKeyBtn, wgPubCopied
+        ? T(tv::i18n::Key::BtnCopied)
+        : wgText(model.language, L"Copy Public Key", L"复制公钥", L"複製公鑰"));
+    set(WgConfigBtn, wgText(model.language, L"Configure .conf\u2026", L"配置 .conf\u2026", L"設定 .conf\u2026"));
+    if (hasWgErr != c.wgError) {
+        c.wgError = hasWgErr;
+        invalidateControl(WgSubtitle);
+        needLayout = true;
+    }
+    if (model.wgEnabled != c.wgEnabled) {
+        c.wgEnabled = model.wgEnabled;
+        invalidateControl(WgToggle);
+        needLayout = true;
+    }
+    showIfChanged(WgTitle, showWg);
+    showIfChanged(WgSubtitle, showWg);
+    showIfChanged(WgToggle, showWg);
+    showIfChanged(WgPubKeyLabel, showWgExpanded);
+    showIfChanged(WgCopyPubKeyBtn, showWgExpanded);
+    showIfChanged(WgConfigBtn, showWgExpanded);
+    enableIfChanged(WgToggle, model.reachable);
+    enableIfChanged(WgCopyPubKeyBtn, showWgExpanded && !model.wgPublicKey.empty());
+    enableIfChanged(WgConfigBtn, showWgExpanded && model.reachable);
+
     const bool tsActive = !model.url.empty() && model.networkError.empty();
     const bool dirActive = model.directEnabled && model.directError.empty();
+    const bool wgActive = model.wgEnabled && model.wgListening && model.wgError.empty();
     if (!c.initialized || shareTab != c.shareTab || tsActive != c.tsActive)
         invalidateControl(TabTailscale);
     if (!c.initialized || shareTab != c.shareTab || dirActive != c.dirActive)
         invalidateControl(TabDirect);
+    if (!c.initialized || shareTab != c.shareTab || wgActive != c.wgActive)
+        invalidateControl(TabWireGuard);
     if (shareTab != c.shareTab)
         needLayout = true;
     c.shareTab = shareTab;
     c.tsActive = tsActive;
     c.dirActive = dirActive;
+    c.wgActive = wgActive;
 
-    const bool online = tsActive || dirActive;
+    const bool online = tsActive || dirActive || wgActive;
     const std::wstring nextState = !hasFetched         ? T(tv::i18n::Key::StatusStarting)
                                    : !online           ? T(tv::i18n::Key::StatusOffline)
                                    : !model.displays   ? T(tv::i18n::Key::StatusNoDisplay)

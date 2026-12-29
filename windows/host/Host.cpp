@@ -35,10 +35,14 @@ void registerPeersRoute(http::Server& server, HostState& state, std::function<vo
         if (onLocalRequest && state.local && state.local(r)) onLocalRequest();
         std::vector<TailnetPeer> peers;
         bool online = false;
+        std::shared_ptr<wg::Runtime> wgRt;
+        bool wgOn = false;
         {
             std::lock_guard lock(state.mutex);
             online = !state.net.authority.empty();
             peers = state.net.peers;
+            wgOn = state.wgCfg.enabled;
+            wgRt = state.wgRuntime;
         }
         auto writePeers = [&](const std::vector<TailnetPeer>& list, bool complete) {
             auto outDoc = MutJsonDoc::array();
@@ -66,10 +70,27 @@ void registerPeersRoute(http::Server& server, HostState& state, std::function<vo
             res.set_header("X-Discovery-Complete", complete ? "1" : "0");
             reply(res, outDoc);
         };
-        if (!online) return writePeers({}, true);
-
         const bool refresh = r.has_param("refresh") && r.get_param_value("refresh") == "1";
-        writePeers(state.peerCache.get(peers, refresh), true);
+        std::vector<TailnetPeer> merged;
+        if (online) {
+            merged = state.peerCache.get(peers, refresh);
+        }
+        if (wgOn && wgRt && wgRt->running()) {
+            auto wgPeers = wgRt->discoverPeers(refresh);
+            for (auto& wp : wgPeers) {
+                bool dup = false;
+                if (!wp.deviceId.empty()) {
+                    for (const auto& existing : merged) {
+                        if (!existing.deviceId.empty() && existing.deviceId == wp.deviceId) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) merged.push_back(std::move(wp));
+            }
+        }
+        writePeers(merged, true);
     });
 }
 } // namespace host_detail
@@ -112,6 +133,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         state.directCfg.token = generateDirectToken();
         if (!state.directCfg.token.empty()) saveDirectConfig(state.directCfg);
     }
+    state.wgCfg = test ? wg::WgConfig{} : wg::loadWgConfig();
     state.restorePending = state.physicalModes;
 
     http::Server server;
@@ -126,10 +148,16 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     std::thread directThread;
     DirectMdnsAdvertiser directMdns;
 
+    std::mutex wgServerMutex;
+    std::unique_ptr<http::Server> wgHttpServer;
+    std::thread wgHttpThread;
+
     auto& mutex = state.mutex;
     auto& net = state.net;
     auto& directCfg = state.directCfg;
     auto& directError = state.directError;
+    auto& wgCfg = state.wgCfg;
+    auto& wgError = state.wgError;
     auto& lastSessionError = state.lastSessionError;
     auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
     auto& authFailures = state.authFailures;
@@ -309,6 +337,113 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         boundDirectPort = 0;
     };
 
+    auto stopWgServer = [&] {
+        std::lock_guard wlock(wgServerMutex);
+        std::shared_ptr<wg::Runtime> rtToStop;
+        {
+            std::lock_guard lock(mutex);
+            rtToStop = std::move(state.wgRuntime);
+        }
+        if (rtToStop) {
+            rtToStop->stop();
+            rtToStop.reset();
+        }
+        if (wgHttpServer) {
+            wgHttpServer->stop();
+        }
+        if (wgHttpThread.joinable()) wgHttpThread.join();
+        wgHttpServer.reset();
+        state.wgHttpPort = 0;
+    };
+
+    auto applyWgConfigLocked = [&](const wg::WgConfig& next, bool persist, std::string* applyErr = nullptr) -> bool {
+        std::shared_ptr<wg::Runtime> rtToStop;
+        {
+            std::lock_guard lock(mutex);
+            rtToStop = std::move(state.wgRuntime);
+        }
+        if (rtToStop) {
+            rtToStop->stop();
+            rtToStop.reset();
+        }
+        if (wgHttpServer) {
+            wgHttpServer->stop();
+        }
+        if (wgHttpThread.joinable()) wgHttpThread.join();
+        wgHttpServer.reset();
+        state.wgHttpPort = 0;
+
+        wg::WgConfig cfg = next;
+        if (cfg.enabled) {
+            std::string keyErr;
+            if (!wg::ensureWgKeys(cfg, &keyErr)) {
+                std::lock_guard lock(mutex);
+                wgError = keyErr.empty() ? "Invalid WireGuard configuration" : keyErr;
+                if (applyErr) *applyErr = wgError;
+                return false;
+            }
+        }
+        if (persist && !wg::saveWgConfig(cfg, applyErr)) {
+            return false;
+        }
+        if (!cfg.enabled) {
+            std::lock_guard lock(mutex);
+            wgCfg = cfg;
+            wgError.clear();
+            return true;
+        }
+
+        auto srv = std::make_unique<http::Server>();
+        if (!srv->wsaOk()) {
+            std::string err = "Winsock initialization failed";
+            if (applyErr) *applyErr = err;
+            std::lock_guard lock(mutex);
+            wgCfg = cfg;
+            wgError = err;
+            return false;
+        }
+        registerWireGuardAuth(*srv, state);
+        registerCommonRoutes(*srv, false, state, TransportMode::WireGuard);
+        int localPort = srv->bind_to_any_port("127.0.0.1");
+        if (localPort <= 0) {
+            std::string err = "Could not bind internal WireGuard HTTP bridge";
+            if (applyErr) *applyErr = err;
+            std::lock_guard lock(mutex);
+            wgCfg = cfg;
+            wgError = err;
+            return false;
+        }
+        state.wgHttpPort = static_cast<uint16_t>(localPort);
+        http::Server* rawSrv = srv.get();
+        std::thread nextThread([rawSrv] { rawSrv->listen_after_bind(); });
+
+        auto rt = std::make_shared<wg::Runtime>();
+        wg::WgRuntimeOptions opts{};
+        opts.localHttpTargetPort = state.wgHttpPort;
+        opts.loopbackOnly = (options != nullptr);
+        std::string rtErr;
+        if (!rt->start(cfg, opts, &rtErr)) {
+            srv->stop();
+            if (nextThread.joinable()) nextThread.join();
+            state.wgHttpPort = 0;
+            std::lock_guard lock(mutex);
+            wgCfg = cfg;
+            wgError = rtErr.empty() ? "Could not start WireGuard runtime" : rtErr;
+            if (applyErr) *applyErr = wgError;
+            return false;
+        }
+
+        {
+            std::lock_guard lock(mutex);
+            wgCfg = cfg;
+            wgError.clear();
+            state.wgRuntime = std::move(rt);
+        }
+        wgHttpServer = std::move(srv);
+        wgHttpThread = std::move(nextThread);
+        return true;
+    };
+
     bool directFirewallSynced = true;
     auto applyDirectConfigLocked = [&](const DirectConfig& next, bool persist, std::string* applyErr = nullptr, bool* appliedOut = nullptr) -> bool {
         if (appliedOut) *appliedOut = false;
@@ -485,6 +620,124 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         // Release revoked Direct sessions after both locks.
     });
+    server.Get("/api/wireguard", [&](const Req& r, Res& res) {
+        if (!state.local(r) || (test && !options)) return replyError(res, "Local access required.", 403);
+        auto doc = MutJsonDoc::object();
+        std::lock_guard lock(mutex);
+        writeWireGuardStatus(doc.root(), state, true);
+        reply(res, doc);
+    });
+    server.Get("/api/wireguard/export", [&](const Req& r, Res& res) {
+        if (!state.local(r) || (test && !options)) return replyError(res, "Local access required.", 403);
+        bool includePriv = r.has_param("includePrivate") && r.get_param_value("includePrivate") == "1";
+        wg::WgConfig cfgCopy;
+        {
+            std::lock_guard lock(mutex);
+            cfgCopy = wgCfg;
+        }
+        wg::ensureWgKeys(cfgCopy);
+        std::string conf = wg::exportWgConfText(cfgCopy, includePriv);
+        if (conf.empty()) return replyError(res, "Could not export WireGuard configuration.", 400);
+        res.set_content(std::move(conf), "text/plain; charset=utf-8");
+    });
+    server.Post("/api/wireguard", [&](const Req& r, Res& res) {
+        if (!state.local(r) || (test && !options)) return replyError(res, "Local access required.", 403);
+        auto bodyDoc = parseBody(r.body);
+        if (!bodyDoc || !bodyDoc.root().isObject()) return replyError(res, "Invalid JSON body", 400);
+        auto body = bodyDoc.root();
+        std::vector<std::shared_ptr<Session>> revoked;
+        {
+            std::lock_guard wlock(wgServerMutex);
+            wg::WgConfig prev;
+            {
+                std::lock_guard lock(mutex);
+                prev = wgCfg;
+            }
+            wg::WgConfig next = prev;
+            if (body.boolean("generateKeys", false)) {
+                next.privateKey.clear();
+                next.publicKey.clear();
+                std::string kerr;
+                if (!wg::ensureWgKeys(next, &kerr)) {
+                    return replyError(res, kerr.empty() ? "Failed to generate WireGuard keys" : kerr, 500);
+                }
+            }
+            if (body["importConf"].isString()) {
+                std::string impErr;
+                if (!wg::importWgConfText(body.str("importConf"), next, &impErr)) {
+                    return replyError(res, impErr.empty() ? "Invalid WireGuard .conf" : impErr, 400);
+                }
+            }
+            if (body["enabled"].isBool()) next.enabled = body.boolean("enabled");
+            if (body["address"].isString()) {
+                std::string addr = body.str("address");
+                if (!addr.empty()) next.address = std::move(addr);
+            }
+            if (auto lp = body["listenPort"]; lp.isInt()) {
+                int v = lp.i32();
+                if (v < 0 || v > 65535) return replyError(res, "Invalid listenPort", 400);
+                next.listenPort = static_cast<uint16_t>(v);
+            }
+            if (auto mtu = body["mtu"]; mtu.isInt()) {
+                int v = mtu.i32();
+                if (v < 576 || v > 1500) return replyError(res, "Invalid MTU (expected 576..1500)", 400);
+                next.mtu = static_cast<uint16_t>(v);
+            }
+            if (body["enableRelayForwarding"].isBool()) {
+                next.enableRelayForwarding = body.boolean("enableRelayForwarding");
+            }
+            if (auto ap = body["addPeer"]; ap.isObject()) {
+                wg::WgPeerConfig p;
+                p.name = ap.str("name");
+                p.publicKey = ap.str("publicKey");
+                p.presharedKey = ap.str("presharedKey");
+                p.endpoint = ap.str("endpoint");
+                p.persistentKeepalive = static_cast<uint16_t>(std::clamp(ap.i32("persistentKeepalive", 25), 0, 65535));
+                ap["allowedIps"].forEachArray([&](JsonVal item) {
+                    if (item.isString() && !item.str().empty()) p.allowedIps.push_back(item.str());
+                });
+                if (p.publicKey.empty()) return replyError(res, "Peer publicKey is required", 400);
+                bool replaced = false;
+                for (auto& existing : next.peers) {
+                    if (existing.publicKey == p.publicKey) {
+                        existing = p;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) next.peers.push_back(std::move(p));
+            }
+            if (body["removePeer"].isString()) {
+                std::string target = body.str("removePeer");
+                std::erase_if(next.peers, [&](const auto& p) {
+                    return p.publicKey == target || (!p.name.empty() && p.name == target);
+                });
+            }
+            if (!next.enabled && prev.enabled) {
+                std::lock_guard lock(mutex);
+                for (auto it = sessions.begin(); it != sessions.end();) {
+                    if (it->second.mode == TransportMode::WireGuard) {
+                        revoked.push_back(std::move(it->second.session));
+                        it = sessions.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            std::string applyErr;
+            if (!applyWgConfigLocked(next, !test, &applyErr)) {
+                auto doc = MutJsonDoc::object();
+                std::lock_guard lock(mutex);
+                writeWireGuardStatus(doc.root(), state, true);
+                doc.root().set("error", applyErr.empty() ? "Could not apply WireGuard settings" : applyErr);
+                return reply(res, doc, 400);
+            }
+            auto doc = MutJsonDoc::object();
+            std::lock_guard lock(mutex);
+            writeWireGuardStatus(doc.root(), state, true);
+            reply(res, doc);
+        }
+    });
     if (state.port == 0) state.port = server.bind_to_any_port("127.0.0.1");
     else if (!server.bind_to_port("127.0.0.1", state.port)) state.port = -1;
     if (state.port <= 0) {
@@ -498,6 +751,10 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             directBindPending.store(true, std::memory_order_release);
         }
     }
+    if (!test && wgCfg.enabled) {
+        std::lock_guard wlock(wgServerMutex);
+        applyWgConfigLocked(wgCfg, false);
+    }
     rtc.startHevcProbe();
     if (test) refresh();
     std::jthread maintenance([&](std::stop_token stop){
@@ -509,6 +766,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             bool hasSessions = false;
             if (++ticks % 5 == 0) {
                 std::vector<std::shared_ptr<Session>> expired;
+                std::vector<uint16_t> expiredWgPorts;
                 bool shouldRestore = false;
                 {
                     std::lock_guard lock(mutex);
@@ -517,6 +775,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                     }
                     for (auto it = sessions.begin(); it != sessions.end(); ) {
                         if (it->second.session->expired()) {
+                            if (it->second.wgRtcPort > 0) expiredWgPorts.push_back(it->second.wgRtcPort);
                             expired.push_back(std::move(it->second.session));
                             it = sessions.erase(it);
                         } else {
@@ -539,6 +798,16 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                         idleSince && (Clock::now() - *idleSince >= std::chrono::seconds(3))) {
                         restorePending = !restoreModes();
                         idleSince = Clock::now();
+                    }
+                }
+                if (!expiredWgPorts.empty()) {
+                    std::shared_ptr<wg::Runtime> wgRt;
+                    {
+                        std::lock_guard lock(mutex);
+                        wgRt = state.wgRuntime;
+                    }
+                    if (wgRt) {
+                        for (uint16_t p : expiredWgPorts) wgRt->unregisterSessionUdpPort(p);
                     }
                 }
                 // Release expired sessions outside `mutex`.
@@ -606,6 +875,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     });
     if (options && options->listening) options->listening(state.port);
     server.listen_after_bind();
+    stopWgServer();
     stopDirectServer();
     maintenance.request_stop();
     maintenance.join();

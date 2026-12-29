@@ -6,8 +6,9 @@ namespace panel_ui {
 namespace {
 
 std::vector<int> visibleInteractiveIds() {
-    std::vector<int> ids{TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
-                         TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn};
+    std::vector<int> ids{TabTailscale, TabDirect, TabWireGuard, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
+                         TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn,
+                         WgToggle, WgCopyPubKeyBtn, WgConfigBtn};
     for (int id = FirstPeer; id < int(controls.size()); ++id) ids.push_back(id);
     ids.insert(ids.end(), {FooterVersion, RemoteUnlock, Login});
     std::erase_if(ids, [](int id) { return id < 0 || id >= int(controls.size()) || !controls[id].visible; });
@@ -15,7 +16,7 @@ std::vector<int> visibleInteractiveIds() {
 }
 
 bool isToggleId(int id) {
-    return id == Login || id == RemoteUnlock || id == DirToggle;
+    return id == Login || id == RemoteUnlock || id == DirToggle || id == WgToggle;
 }
 
 int stablePeerRuntimeId(const std::wstring &dns) {
@@ -29,18 +30,22 @@ int stablePeerRuntimeId(const std::wstring &dns) {
 
 std::wstring automationIdFor(int id) {
     switch (id) {
-    case TabTailscale:  return L"TabTailscale";
-    case TabDirect:     return L"TabDirect";
-    case Copy:          return L"Copy";
-    case TsOpenConsole: return L"TsOpenConsole";
-    case TsGetTailscale: return L"TsGetTailscale";
-    case TsCopyAiBtn:   return L"TsCopyAiBtn";
-    case DirCopyAiBtn:  return L"DirCopyAiBtn";
-    case DirToggle:     return L"DirToggle";
-    case DirCopyBtn:    return L"DirCopyBtn";
-    case DirResetBtn:   return L"DirResetBtn";
-    case DirPortPill:   return L"DirPortPill";
-    case DirAddrCombo:  return L"DirAddrCombo";
+    case TabTailscale:    return L"TabTailscale";
+    case TabDirect:       return L"TabDirect";
+    case TabWireGuard:    return L"TabWireGuard";
+    case Copy:            return L"Copy";
+    case TsOpenConsole:   return L"TsOpenConsole";
+    case TsGetTailscale:  return L"TsGetTailscale";
+    case TsCopyAiBtn:     return L"TsCopyAiBtn";
+    case DirCopyAiBtn:    return L"DirCopyAiBtn";
+    case DirToggle:       return L"DirToggle";
+    case DirCopyBtn:      return L"DirCopyBtn";
+    case DirResetBtn:     return L"DirResetBtn";
+    case DirPortPill:     return L"DirPortPill";
+    case DirAddrCombo:    return L"DirAddrCombo";
+    case WgToggle:        return L"WgToggle";
+    case WgCopyPubKeyBtn: return L"WgCopyPubKeyBtn";
+    case WgConfigBtn:     return L"WgConfigBtn";
     case FooterVersion: return L"FooterVersion";
     case RemoteUnlock:  return L"RemoteUnlock";
     case Login:         return L"Login";
@@ -58,10 +63,12 @@ std::wstring nameFor(int id) {
     switch (id) {
     case TabTailscale: return L"Tailscale";
     case TabDirect:    return L"LAN / VPN";
+    case TabWireGuard: return L"WireGuard";
     case WinMinBtn:    return L"Minimize";
     case WinCloseBtn:  return L"Close";
     case DirToggle:    return T(tv::i18n::Key::DirectCardTitle);
     case DirResetBtn:  return T(tv::i18n::Key::DirectRotateTooltip);
+    case WgToggle:     return controls[WgTitle].text.empty() ? L"WireGuard" : controls[WgTitle].text;
     default: break;
     }
     if (id >= FirstPeer && size_t(id - FirstPeer) < peers.size()) {
@@ -76,7 +83,7 @@ std::wstring nameFor(int id) {
 }
 
 long controlTypeFor(int id) {
-    if (id == TabTailscale || id == TabDirect) return UIA_TabItemControlTypeId;
+    if (id == TabTailscale || id == TabDirect || id == TabWireGuard) return UIA_TabItemControlTypeId;
     if (id == TsGetTailscale) return UIA_HyperlinkControlTypeId;
     if (isToggleId(id)) return UIA_CheckBoxControlTypeId;
     return UIA_ButtonControlTypeId;
@@ -434,6 +441,7 @@ public:
         if (id < 0) return UIA_E_ELEMENTNOTAVAILABLE;
         bool on = (id == Login)        ? model.login
                 : (id == RemoteUnlock) ? model.remoteUnlock
+                : (id == WgToggle)     ? model.wgEnabled
                                        : model.directEnabled;
         *pRetVal = on ? ToggleState_On : ToggleState_Off;
         return S_OK;

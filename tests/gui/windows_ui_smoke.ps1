@@ -417,6 +417,7 @@ public sealed class MockHostServer : IDisposable {
     public bool LaunchAtLogin { get; set; }
     public bool DirectEnabled { get; set; }
     public int DirectPort { get; set; }
+    public bool WireGuardEnabled { get; set; }
     public int RotateCount { get; private set; }
     public int RequestCount { get; private set; }
     public bool Online { get; set; }
@@ -427,6 +428,7 @@ public sealed class MockHostServer : IDisposable {
         LaunchAtLogin = false;
         DirectEnabled = false;
         DirectPort = 7444;
+        WireGuardEnabled = false;
         Online = true;
         FailPeers = false;
         PeerCount = 2;
@@ -517,6 +519,9 @@ public sealed class MockHostServer : IDisposable {
                             "\"virtualDisplayDriverInstalled\":true," +
                             "\"direct\":{\"enabled\":" + (DirectEnabled ? "true" : "false") + ",\"port\":" + DirectPort +
                             ",\"error\":\"\",\"addresses\":" + addrs + "}," +
+                            "\"wireguard\":{\"enabled\":" + (WireGuardEnabled ? "true" : "false") +
+                            ",\"listening\":" + (WireGuardEnabled ? "true" : "false") +
+                            ",\"address\":\"10.77.0.1/24\",\"listenPort\":51820,\"publicKey\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"error\":\"\",\"peers\":[]}," +
                             "\"update\":{\"current\":\"1.2.1\",\"state\":\"idle\",\"available\":\"\",\"progress\":0}}";
                     } else if (method == "GET" && path.StartsWith("/api/peers", StringComparison.Ordinal)) {
                         extraHeaders = "X-Discovery-Complete: 1\r\n";
@@ -561,6 +566,10 @@ public sealed class MockHostServer : IDisposable {
                                 if (int.TryParse(body.Substring(s, e - s), out parsed) && parsed >= 1024 && parsed <= 65535)
                                     DirectPort = parsed;
                             }
+                            json = "{}";
+                        } else if (path == "/api/wireguard") {
+                            if (body.Contains("\"enabled\":true")) WireGuardEnabled = true;
+                            else if (body.Contains("\"enabled\":false")) WireGuardEnabled = false;
                             json = "{}";
                         } else if (path == "/api/update/check") {
                             json = "{\"ok\":true,\"updateAvailable\":false,\"currentVersion\":\"1.2.1\"}";
@@ -737,10 +746,31 @@ try {
         return $server.DirectEnabled -and $s.ContainsKey('DirCopyBtn') -and $s.ContainsKey('DirResetBtn') -and $s.ContainsKey('DirPortPill')
     } | Out-Null
 
+    # Click WireGuard tab via real client coordinates to exercise WM_NCHITTEST / hitControl / mouse click path.
+    $wgSnap = $uia.Snapshot($hwnd)
+    if (-not $wgSnap.ContainsKey('TabWireGuard')) { throw "TabWireGuard missing from UIA snapshot" }
+    $wgRect = $wgSnap['TabWireGuard'].Rect
+    $wgPt = [WinGuiHarness+POINT]::new()
+    $wgPt.X = [int](($wgRect.Left + $wgRect.Right) / 2)
+    $wgPt.Y = [int](($wgRect.Top + $wgRect.Bottom) / 2)
+    if (-not [WinGuiHarness]::ScreenToClient($hwnd, [ref]$wgPt)) { throw "ScreenToClient(TabWireGuard) failed" }
+    [WinGuiHarness]::ClickClient($hwnd, $wgPt.X, $wgPt.Y)
+    Wait-Until -Label 'WireGuard tab active via mouse click' -TimeoutMs 4000 -Condition {
+        $s = $uia.Snapshot($hwnd)
+        return $s.ContainsKey('WgToggle') -and (-not $s.ContainsKey('Copy')) -and (-not $s.ContainsKey('DirToggle'))
+    } | Out-Null
+
+    if (-not $uia.Toggle($hwnd, 'WgToggle')) { throw "UIA Toggle(WgToggle) failed" }
+    Wait-Until -Label 'WireGuard enabled controls visible' -TimeoutMs 4000 -Condition {
+        $s = $uia.Snapshot($hwnd)
+        return $server.WireGuardEnabled -and $s.ContainsKey('WgCopyPubKeyBtn') -and $s['WgCopyPubKeyBtn'].Enabled -and
+            $s.ContainsKey('WgConfigBtn') -and $s['WgConfigBtn'].Enabled
+    } | Out-Null
+
     if (-not $uia.Invoke($hwnd, 'TabTailscale')) { throw "UIA Invoke(TabTailscale) failed" }
     Wait-Until -Label 'Tailscale tab active' -TimeoutMs 4000 -Condition {
         $s = $uia.Snapshot($hwnd)
-        return $s.ContainsKey('Copy') -and (-not $s.ContainsKey('DirToggle'))
+        return $s.ContainsKey('Copy') -and (-not $s.ContainsKey('DirToggle')) -and (-not $s.ContainsKey('WgToggle'))
     } | Out-Null
 
     [void][WinGuiHarness]::MoveWindow($hwnd, 80, 80, 520, 460, $true)
@@ -869,7 +899,7 @@ try {
     $dpis = @(96, 120, 144, 192)
     $reopenCount = 0
     $seenActions = [System.Collections.Generic.HashSet[int]]::new()
-    $safeClickTargets = @('TabTailscale', 'TabDirect', 'Login', 'DirToggle', 'DirResetBtn')
+    $safeClickTargets = @('TabTailscale', 'TabDirect', 'TabWireGuard', 'Login', 'DirToggle', 'DirResetBtn', 'WgToggle')
 
     for ($i = 1; $i -le $FuzzActions; $i++) {
         $proc = $activeSession.Proc
@@ -893,7 +923,8 @@ try {
                 [void][WinGuiHarness]::SendThemeChanged($hwnd, 2000)
             }
             3 {
-                $tab = if ((& $nextRand 2) -eq 0) { 'TabDirect' } else { 'TabTailscale' }
+                $tabs = @('TabTailscale', 'TabDirect', 'TabWireGuard')
+                $tab = $tabs[(& $nextRand $tabs.Length)]
                 [void]$uia.Invoke($hwnd, $tab)
             }
             4 {
@@ -929,7 +960,10 @@ try {
                         }
                     }
                 } else {
-                    [WinGuiHarness]::ClickClient($hwnd, 240, 24)
+                    $cr = New-Object WinGuiHarness+RECT
+                    if ([WinGuiHarness]::GetClientRect($hwnd, [ref]$cr) -and $cr.Right -gt 0 -and $cr.Bottom -gt 0) {
+                        [WinGuiHarness]::ClickClient($hwnd, [int]($cr.Right / 2), [int]([Math]::Min(24, $cr.Bottom / 2)))
+                    }
                 }
             }
             9 {

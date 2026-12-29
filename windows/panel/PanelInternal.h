@@ -43,11 +43,13 @@ using Microsoft::WRL::ComPtr;
 constexpr wchar_t mainClass[] = L"TailRemote.NativePanel";
 constexpr wchar_t portClass[] = L"TailRemote.PortPopover";
 constexpr wchar_t vddClass[] = L"TailRemote.VddDialog";
+constexpr wchar_t wgClass[] = L"TailRemote.WireGuardDialog";
 
 
 constexpr UINT fetched = WM_APP + 1, discovered = WM_APP + 2, serviceDone = WM_APP + 3, directDone = WM_APP + 4,
                updateChecked = WM_APP + 5, updateStageMsg = WM_APP + 6, updateApplied = WM_APP + 7,
                directToggleStepDone = WM_APP + 8, vddStageMsg = WM_APP + 9, vddInstallDone = WM_APP + 10,
+               wgDone = WM_APP + 11,
                triggerManualUpdateCheck = WM_APP + 20,
                triggerSilentUpdateCheck = WM_APP + 21, uiaActivateMsg = WM_APP + 22,
                wakeDone = WM_APP + 23;
@@ -72,13 +74,28 @@ enum ID {
     TsCopyAiBtn = 32,
     DirCopyAiBtn = 33,
     TsGetTailscale = 34,
+    TabWireGuard = 35,
+    WgToggle = 36,
+    WgCopyPubKeyBtn = 37,
+    WgConfigBtn = 38,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
+    WgTitle, WgSubtitle, WgPubKeyLabel,
     PeersTitle, EmptyLabel, FirstPeer
 };
+static_assert(TabWireGuard < StatusLabel && WgToggle < StatusLabel &&
+              WgCopyPubKeyBtn < StatusLabel && WgConfigBtn < StatusLabel,
+              "Interactive control IDs must precede StatusLabel");
 enum PortPopID { PortEdit = 151, PortApply = 152 };
 enum VddID { VddInstall = 301, VddCancel = 302 };
+enum WgDlgID { WgDlgEdit = 401, WgDlgImport = 402, WgDlgExport = 403, WgDlgGenKey = 404, WgDlgSave = 405, WgDlgCancel = 406 };
 
-enum class ShareTab { Tailscale, Direct };
+enum class ShareTab { Tailscale, Direct, WireGuard };
+
+inline const wchar_t *wgText(const std::string &lang, const wchar_t *en, const wchar_t *zhHans, const wchar_t *zhHant = nullptr) {
+    if (lang == "zh-Hans") return zhHans;
+    if (lang == "zh-Hant") return zhHant ? zhHant : zhHans;
+    return en;
+}
 
 constexpr int kRowH = 56;
 constexpr int kHeaderH = 48;
@@ -131,6 +148,10 @@ struct DialogState {
 
     HWND vddWindow = nullptr, vddStatusLbl = nullptr, vddInstallBtn = nullptr, vddCancelBtn = nullptr;
     bool vddBusy = false;
+
+    HWND wgWindow = nullptr, wgEdit = nullptr, wgSaveBtn = nullptr, wgCancelBtn = nullptr;
+    HFONT wgUiFont = nullptr, wgMonoFont = nullptr;
+    bool wgBusy = false;
 };
 
 extern ThemeState theme;
@@ -199,6 +220,8 @@ void openPortPopover();
 void applyPortFromPopover();
 LRESULT CALLBACK vddProc(HWND w, UINT msg, WPARAM a, LPARAM b);
 void openVddDialog();
+LRESULT CALLBACK wgProc(HWND w, UINT msg, WPARAM a, LPARAM b);
+void openWgConfigDialog();
 void startUpdateCheck(bool manual);
 void promptAvailableUpdate();
 void startUpdateInstall();

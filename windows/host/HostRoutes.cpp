@@ -167,7 +167,51 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s) {
     }
 }
 
-void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
+void writeWireGuardStatus(MutJsonVal out, const HostState& state, bool includeDetails) {
+    wg::WgStatusSnapshot snap;
+    if (state.wgRuntime) {
+        snap = state.wgRuntime->statusSnapshot();
+    } else {
+        snap.enabled = state.wgCfg.enabled;
+        snap.listening = false;
+        snap.address = state.wgCfg.address;
+        snap.localIp = state.wgCfg.localIp();
+        snap.listenPort = state.wgCfg.listenPort;
+        snap.httpPort = state.wgCfg.httpPort;
+        snap.publicKey = state.wgCfg.publicKey;
+    }
+    if (!state.wgError.empty()) snap.error = state.wgError;
+    out.set("enabled", state.wgCfg.enabled)
+       .set("listening", snap.listening)
+       .set("address", state.wgCfg.address)
+       .set("localIp", state.wgCfg.localIp())
+       .set("listenPort", state.wgCfg.listenPort)
+       .set("httpPort", state.wgCfg.httpPort);
+    if (!snap.error.empty()) out.set("error", snap.error);
+    if (includeDetails) {
+        out.set("publicKey", state.wgCfg.publicKey.empty()
+                                 ? wg::derivePublicKey(state.wgCfg.privateKey)
+                                 : state.wgCfg.publicKey);
+        auto arr = out.addArr("peers");
+        for (const auto& p : snap.peers) {
+            auto row = arr.pushObj();
+            if (!p.name.empty()) row.set("name", p.name);
+            row.set("publicKey", p.publicKey)
+               .set("connected", p.connected)
+               .set("rxBytes", static_cast<int64_t>(p.rxBytes))
+               .set("txBytes", static_cast<int64_t>(p.txBytes));
+            if (!p.endpoint.empty()) row.set("endpoint", p.endpoint);
+            if (!p.targetIp.empty()) row.set("targetIp", p.targetIp);
+            if (!p.gatewayUrl.empty()) row.set("gatewayUrl", p.gatewayUrl);
+            if (p.lastHandshakeMs > 0) row.set("lastHandshakeMs", static_cast<int64_t>(p.lastHandshakeMs));
+            auto aips = row.addArr("allowedIps");
+            for (const auto& c : p.allowedIps) aips.push(c);
+        }
+    }
+}
+
+void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, TransportMode mode) {
+    const bool isWg = (mode == TransportMode::WireGuard);
     auto& test = state.test;
     auto& physicalModes = state.physicalModes;
     auto& web = state.web;
@@ -185,7 +229,20 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
     auto& restorePending = state.restorePending;
     auto& idleSince = state.idleSince;
-    auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
+    auto ownerOf = [&state, isDirect, isWg](const Req& r) {
+        if (isWg) {
+            std::shared_ptr<wg::Runtime> wgRt;
+            {
+                std::lock_guard lock(state.mutex);
+                wgRt = state.wgRuntime;
+            }
+            if (wgRt) {
+                if (auto p = wgRt->lookupInboundPeer(r.remote_port)) return p->ip;
+            }
+            return std::string("wg-unknown");
+        }
+        return isDirect ? directPeerIP(r) : peerIP(r);
+    };
     auto writeLanList = [](MutJsonVal arr, const std::vector<LanInterface>& lans) {
         for (const auto& iface : lans) {
             auto row = arr.pushObj();
@@ -219,7 +276,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto buildStatusDoc = [&, isDirect](const Req& r) {
         auto doc = MutJsonDoc::object();
         auto payload = doc.root();
-        const bool hostLocal = !isDirect && local(r);
+        const bool hostLocal = !isDirect && !isWg && local(r);
         auto outputs = available();
         const auto vddState = vdd::queryDriverState();
         const bool loginLaunch = launchAtLogin();
@@ -228,7 +285,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         const bool sessionLocked = isCurrentProcessSessionLocked();
         const auto localLans = wol::activeLanInterfaces();
         const auto cachedPeers =
-            (!isDirect && !localLans.empty()) ? wol::loadCachedPeers() : decltype(wol::loadCachedPeers()){};
+            (!isDirect && !isWg && !localLans.empty()) ? wol::loadCachedPeers() : decltype(wol::loadCachedPeers()){};
         const std::string skippedVer = hostLocal ? skippedUpdateVersion() : std::string{};
         const auto updateSnap = updaterMgr.snapshot();
 
@@ -259,7 +316,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 row.direct = active.direct;
                 row.diag = active.session->diagnostics();
                 recordSessionDiagLocked(state, row.diag);
-                if (!active.direct) {
+                if (active.mode == TransportMode::WireGuard) {
+                    row.networkPath = "wireguard";
+                } else if (!active.direct) {
                     auto info = lookupPeerNetworkInfo(net.peers, active.owner);
                     row.peerId = std::move(info.peerId);
                     row.networkPath = std::move(info.networkPath);
@@ -350,6 +409,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         writeUpdateStatus(payload.addObj("update"), updateSnap);
         writeDirectStatus(payload.addObj("direct"), directCfgSnap, directErrSnap, hostLocal);
+        writeWireGuardStatus(payload.addObj("wireguard"), state, hostLocal);
         writeLanList(payload.addArr("lan"), localLans);
         if (!cachedPeers.empty()) {
             struct WakeableRow {
@@ -405,8 +465,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto doc = buildStatusDoc(r);
         reply(res, doc);
     });
-    srv.Post("/api/wake", [&, isDirect](const Req& r, Res& res) {
-        if (isDirect) return replyError(res, "Tailnet access required.", 403);
+    srv.Post("/api/wake", [&, isDirect, isWg](const Req& r, Res& res) {
+        if (isDirect || isWg) return replyError(res, "Tailnet access required.", 403);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc || !bodyDoc.root().isObject()) {
             return replyError(res, "Invalid JSON body.", 400);
@@ -470,8 +530,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         out.root().set("ok", true).set("mac", *mac).set("via", deviceName()).set("relayed", false);
         reply(res, out);
     });
-    srv.Post("/api/update/check", [&, isDirect](const Req& r, Res& res) {
-        if (isDirect || !local(r)) return replyError(res, "Local access required.", 403);
+    srv.Post("/api/update/check", [&, isDirect, isWg](const Req& r, Res& res) {
+        if (isDirect || isWg || !local(r)) return replyError(res, "Local access required.", 403);
         bool manual = true;
         if (!r.body.empty()) {
             auto bodyDoc = JsonDoc::parse(r.body);
@@ -486,8 +546,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         writeUpdateStatus(doc.root().addObj("update"), updaterMgr.snapshot());
         reply(res, doc);
     });
-    srv.Post("/api/update/install", [&, isDirect](const Req& r, Res& res) {
-        const bool hostLocal = !isDirect && local(r);
+    srv.Post("/api/update/install", [&, isDirect, isWg](const Req& r, Res& res) {
+        const bool hostLocal = !isDirect && !isWg && local(r);
         bool relaunchPanel = false;
         unsigned long panelPid = 0;
         std::string manualLang;
@@ -717,7 +777,20 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
     });
     srv.Get("/api/displays/{id}/modes",displayModeRoute);
     srv.Post("/api/displays/{id}/mode",displayModeRoute);
-    registerSessionRoutes(srv, isDirect, state);
+    registerSessionRoutes(srv, isDirect, state, mode);
+    if (isWg) {
+        srv.Get("/api/wg/mesh-peers", [&state](const Req&, Res& res) {
+            auto doc = MutJsonDoc::object();
+            auto arr = doc.root().addArr("peers");
+            std::lock_guard lock(state.mutex);
+            for (const auto& p : state.wgCfg.peers) {
+                for (const auto& ip : wg::extractPeerTargetIps(p)) {
+                    arr.push(ip);
+                }
+            }
+            reply(res, doc);
+        });
+    }
     srv.Get("/icon-180.png", [web](const Req&, Res& res){
         if (res.file(fs::join(web, L"icon-180.png"), "image/png")) return;
         auto png = cachedAppleTouchIconPng();

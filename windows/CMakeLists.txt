@@ -80,6 +80,10 @@ set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
 
+option(TAILREMOTE_BUILD_TESTS "Build Windows unit tests" OFF)
+set(TAILWG_BUILD_TESTS ${TAILREMOTE_BUILD_TESTS} CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailwg" "${CMAKE_CURRENT_BINARY_DIR}/tailwg")
+
 add_library(rtc STATIC
   host/json/Json.cpp
   host/input/Stylus.cpp
@@ -102,8 +106,9 @@ if(MSVC)
     DesktopCapture.cpp DesktopColor.cpp Encoder.cpp EncoderFrame.cpp TailOpus.c
     tailrtc_crypto.c tailrtc_send.c
     srtp_wrap.c rtp_rtcp.c bwe.c tailrtc_media.c tailrtc_transport.c sctp_data.c
+    tailwg_crypto.c tailwg_protocol.c tailwg_tcp.c
   )
-  foreach(_tgt media rtc tailrtc)
+  foreach(_tgt media rtc tailrtc tailwg)
     get_target_property(_src_dir ${_tgt} SOURCE_DIR)
     get_target_property(_srcs ${_tgt} SOURCES)
     foreach(_src IN LISTS _srcs)
@@ -146,6 +151,9 @@ add_library(host STATIC
   host/transfer/TransferClipboard.cpp
   host/transfer/TransferClipboardBridge.cpp
   host/DirectNetwork.cpp
+  host/wireguard/WgConfig.cpp
+  host/wireguard/WgSdpRewrite.cpp
+  host/wireguard/WgRuntime.cpp
   host/mdns/DirectMdns.cpp
   host/Firewall.cpp
   host/WakeOnLAN.cpp
@@ -155,7 +163,7 @@ add_library(host STATIC
   host/VirtualDisplay.cpp
   host/VirtualDisplayPackage.cpp
 )
-target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof)
+target_link_libraries(host PUBLIC rtc tailwg winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof)
 
 add_executable(TailRemote WIN32
   host/Main.cpp
@@ -181,7 +189,7 @@ add_executable(TailRemote WIN32
 )
 tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
-target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore userenv)
+target_link_libraries(TailRemote PRIVATE host comctl32 comdlg32 d2d1 dwrite uiautomationcore userenv)
 
 add_executable(tailremote-cli host/cli/CliMain.c)
 tv_add_version_rc(tailremote-cli "TailRemote CLI" "tailremote" "tailremote.com")
@@ -264,6 +272,10 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_direct_network PRIVATE host)
   add_test(NAME test_direct_network COMMAND test_direct_network)
 
+  add_executable(test_wireguard_host tests/test_wireguard_host.cpp)
+  target_link_libraries(test_wireguard_host PRIVATE host)
+  add_test(NAME test_wireguard_host COMMAND test_wireguard_host)
+
   add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp host/input/Stylus.cpp $<TARGET_OBJECTS:noeh_stubs>)
   target_include_directories(test_input PRIVATE host)
   target_compile_definitions(test_input PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
@@ -324,7 +336,7 @@ if(TAILREMOTE_BUILD_TESTS)
   add_test(NAME test_wgc_seh COMMAND test_wgc_seh)
 
   if(MSVC)
-    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_peers_auth test_peer_discovery test_wgc_seh)
+    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_wireguard_host test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_peers_auth test_peer_discovery test_wgc_seh)
       target_compile_options(${_tv_test} PRIVATE /utf-8)
     endforeach()
   endif()

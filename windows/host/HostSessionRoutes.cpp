@@ -91,7 +91,8 @@ RECT resolveDisplayBounds(const std::string& displayId) {
 }
 } // namespace
 
-void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
+void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state, TransportMode mode) {
+    const bool isWg = (mode == TransportMode::WireGuard);
     auto& test = state.test;
     auto& local = state.local;
     auto& available = state.available;
@@ -104,9 +105,32 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& lastSessionError = state.lastSessionError;
     auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
     auto& idleSince = state.idleSince;
-    auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
-    auto control = [&, ownerOf](const Req& r, Res& res){
+    auto ownerOf = [&state, isDirect, isWg](const Req& r) {
+        if (isWg) {
+            std::shared_ptr<wg::Runtime> wgRt;
+            {
+                std::lock_guard lock(state.mutex);
+                wgRt = state.wgRuntime;
+            }
+            if (wgRt) {
+                if (auto p = wgRt->lookupInboundPeer(r.remote_port)) return p->ip;
+            }
+            return std::string("wg-unknown");
+        }
+        return isDirect ? directPeerIP(r) : peerIP(r);
+    };
+    auto unregisterWgPort = [&state](uint16_t port) {
+        if (port == 0) return;
+        std::shared_ptr<wg::Runtime> wgRt;
+        {
+            std::lock_guard lock(state.mutex);
+            wgRt = state.wgRuntime;
+        }
+        if (wgRt) wgRt->unregisterSessionUdpPort(port);
+    };
+    auto control = [&, ownerOf, unregisterWgPort](const Req& r, Res& res){
         std::vector<std::shared_ptr<Session>> kicked;
+        std::vector<uint16_t> kickedWgPorts;
         bool active = false;
         auto owner = ownerOf(r);
         {
@@ -114,6 +138,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (r.method == "POST") {
                 for (auto it = sessions.begin(); it != sessions.end(); ) {
                     if (it->second.owner == owner) {
+                        if (it->second.wgRtcPort > 0) kickedWgPorts.push_back(it->second.wgRtcPort);
                         kicked.push_back(std::move(it->second.session));
                         it = sessions.erase(it);
                     } else {
@@ -123,6 +148,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
             active = std::any_of(sessions.begin(),sessions.end(),[&](auto& i){return i.second.owner == owner;});
         }
+        for (uint16_t p : kickedWgPorts) unregisterWgPort(p);
         if (!kicked.empty()) {
             const std::string msg = "direction-switched";
             for (const auto& s : kicked) s->sendMessage(msg);
@@ -134,9 +160,9 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     };
     srv.Get("/api/control-state", control);
     srv.Post("/api/control-state", control);
-    srv.Post("/api/offer", [&, isDirect, ownerOf](const Req& r, Res& res){
+    srv.Post("/api/offer", [&, isDirect, isWg, mode, ownerOf, unregisterWgPort](const Req& r, Res& res){
         if (!test) state.updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
-        if (!isDirect && !test && local(r)) return replyError(res, "Open TailRemote from another tailnet device", 403);
+        if (!isDirect && !isWg && !test && local(r)) return replyError(res, "Open TailRemote from another tailnet device", 403);
         if (!test) wakeDisplay();
         auto offerDoc = parseBody(r.body);
         if (!offerDoc) return replyError(res, "Invalid JSON body", 400);
@@ -178,7 +204,13 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         {
             std::lock_guard lock(mutex);
             if (survivingSessions() >= 8) return replyError(res, "Host session limit reached", 429);
-            if (isDirect) {
+            if (isWg) {
+                std::string wgIp = state.wgCfg.localIp();
+                if (!state.wgCfg.enabled || !state.wgRuntime || wgIp.empty()) {
+                    return replyError(res, "WireGuard is not enabled.", 500);
+                }
+                hostIPs = {std::move(wgIp)};
+            } else if (isDirect) {
                 if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)) {
                     return replyError(res, "Authentication required.", 401);
                 }
@@ -203,6 +235,15 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!session->valid()) {
             return replyError(res, "TailRTC initialization failed", 400);
         }
+        const uint16_t wgRtcPort = isWg ? session->localPort() : 0;
+        if (isWg && wgRtcPort > 0) {
+            std::shared_ptr<wg::Runtime> wgRt;
+            {
+                std::lock_guard lock(mutex);
+                wgRt = state.wgRuntime;
+            }
+            if (wgRt) wgRt->registerSessionUdpPort(wgRtcPort);
+        }
         int rejectStatus = 0;
         const char* rejectMsg = nullptr;
         {
@@ -214,15 +255,17 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
             } else {
-                sessions.emplace(key, Active{owner, clientId, hostIPs, isDirect, session});
+                sessions.emplace(key, Active{owner, clientId, hostIPs, isDirect, mode, wgRtcPort, session});
                 idleSince.reset();
             }
         }
         if (rejectStatus != 0) {
+            unregisterWgPort(wgRtcPort);
             session.reset();
             return replyError(res, rejectMsg, rejectStatus);
         }
         auto failOffer = [&](const std::string& msg) {
+            unregisterWgPort(wgRtcPort);
             {
                 std::lock_guard lock(mutex);
                 sessions.erase(key);
@@ -232,7 +275,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
             return replyError(res, msg, 400);
         };
-        if (!isDirect && !test && reverseActive(dns, offer.boolean("switchDirection",false))) {
+        if (!isDirect && !isWg && !test && reverseActive(dns, offer.boolean("switchDirection",false))) {
             std::lock_guard lock(mutex);
             sessions.erase(key);
             auto doc = MutJsonDoc::object();
@@ -264,10 +307,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         const bool hdr = offer.boolean("hdr", false);
         std::string sdp, ansErr;
         if (!session->answer(offer.str("sdp"), hostIPs, offer.boolean("audio",false), sdp, ansErr,
-                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr)) {
+                             codec, preferred, isDirect || isWg, hevcLevel, maxWidth, maxHeight, hdr)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
         std::vector<std::shared_ptr<Session>> displaced;
+        std::vector<uint16_t> displacedWgPorts;
         {
             std::lock_guard lock(mutex);
             if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
@@ -280,6 +324,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (!clientId.empty()) {
                 for (auto it = sessions.begin(); it != sessions.end(); ) {
                     if (it->first != key && it->second.clientId != clientId) {
+                        if (it->second.wgRtcPort > 0) displacedWgPorts.push_back(it->second.wgRtcPort);
                         displaced.push_back(std::move(it->second.session));
                         it = sessions.erase(it);
                     } else {
@@ -288,6 +333,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 }
             }
         }
+        for (uint16_t p : displacedWgPorts) unregisterWgPort(p);
         if (!displaced.empty()) {
             const std::string msg = "session-replaced";
             for (const auto& s : displaced) s->sendMessage(msg);
@@ -298,30 +344,37 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                   .set("sdp", sdp);
         reply(res, doc);
     });
-    auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
+    auto sessionRoute = [&, ownerOf, unregisterWgPort](const Req& r, Res& res) {
         std::shared_ptr<Session> session;
         std::vector<std::string> hostIPs;
         std::string networkPath;
         bool sessDirect = false;
+        bool sessWg = false;
+        uint16_t deletedWgPort = 0;
         {
             std::lock_guard lock(mutex);
             auto i = sessions.find(r.segment);
             if (i == sessions.end() || i->second.owner != ownerOf(r)) return replyError(res, "Session closed", 404);
             session = i->second.session;
             sessDirect = i->second.direct;
+            sessWg = (i->second.mode == TransportMode::WireGuard);
             if (!i->second.hostIPs.empty()) {
                 hostIPs = i->second.hostIPs;
-            } else if (!sessDirect) {
+            } else if (!sessDirect && !sessWg) {
                 hostIPs = net.candidateIps();
             }
-            if (!sessDirect) {
+            if (sessWg) {
+                networkPath = "wireguard";
+            } else if (!sessDirect) {
                 networkPath = lookupPeerNetworkInfo(net.peers, i->second.owner).networkPath;
             }
             if (r.method == "DELETE") {
                 recordSessionDiagLocked(state, session->diagnostics());
+                deletedWgPort = i->second.wgRtcPort;
                 sessions.erase(i);
             }
         }
+        if (deletedWgPort > 0) unregisterWgPort(deletedWgPort);
         if (r.method == "DELETE") return replyEmpty(res);
         if (r.method == "POST" && r.path.ends_with("/stream")) {
             const auto bodyDoc = parseBody(r.body);
@@ -362,7 +415,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
             if (!bodyDoc["sdp"].isString()) return replyError(res, "Missing sdp", 400);
             std::string sdp, ansErr;
-            if (!session->answer(bodyDoc.root().str("sdp"), hostIPs, true, sdp, ansErr, "", "", sessDirect)) {
+            if (!session->answer(bodyDoc.root().str("sdp"), hostIPs, true, sdp, ansErr, "", "", sessDirect || sessWg)) {
                 return replyError(res, ansErr, 400);
             }
             auto outDoc = MutJsonDoc::object();

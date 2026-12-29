@@ -24,9 +24,10 @@ bool directToggleInFlight = false;
 std::optional<bool> desiredDirectEnabled;
 float currentCardH = 124.0f, targetCardH = 124.0f;
 float toggleAnim = 0.0f;
+float wgToggleAnim = 0.0f;
 bool userResized = false;
 LARGE_INTEGER animLastQpc{}, animQpcFreq{};
-bool tsCopied = false, directCopied = false, tsAiCopied = false, dirAiCopied = false;
+bool tsCopied = false, directCopied = false, tsAiCopied = false, dirAiCopied = false, wgPubCopied = false;
 bool hasFetched = false;
 std::optional<bool> pending;
 bool discovering = false, stalePeers = false;
@@ -45,8 +46,9 @@ int width = 520, height = 434;
 std::optional<QrCode> qr;
 
 static std::vector<int> focusOrder() {
-    std::vector<int> order{TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
-                           TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn};
+    std::vector<int> order{TabTailscale, TabDirect, TabWireGuard, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
+                           TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn,
+                           WgToggle, WgCopyPubKeyBtn, WgConfigBtn};
     for (int id = FirstPeer; id < int(controls.size()); ++id) order.push_back(id);
     order.insert(order.end(), {FooterVersion, RemoteUnlock, Login});
     return order;
@@ -125,8 +127,9 @@ static LRESULT onCreate(HWND w) {
     currentCardH = (shareTab == ShareTab::Tailscale) ? 120.0f : 72.0f;
     targetCardH = currentCardH;
     toggleAnim = model.directEnabled ? 1.0f : 0.0f;
+    wgToggleAnim = model.wgEnabled ? 1.0f : 0.0f;
 
-    tabAnim = shareTab == ShareTab::Direct ? 1.f : 0.f;
+    tabAnim = shareTab == ShareTab::WireGuard ? 2.f : (shareTab == ShareTab::Direct ? 1.f : 0.f);
     MARGINS margins{0, 0, 1, 0};
     DwmExtendFrameIntoClientArea(w, &margins);
     tooltipHwnd = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
@@ -418,12 +421,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         return handlePanelTimer(w, a);
     case WM_DESTROY:
         RemovePropW(w, L"TailRemote.ApiPort");
-        for (UINT_PTR tid : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 14u})
+        for (UINT_PTR tid : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 14u, 15u})
             KillTimer(w, tid);
         if (portWindow && IsWindow(portWindow))
             DestroyWindow(portWindow);
         if (vddWindow && IsWindow(vddWindow))
             DestroyWindow(vddWindow);
+        if (dialogs.wgWindow && IsWindow(dialogs.wgWindow))
+            DestroyWindow(dialogs.wgWindow);
         if (tooltipHwnd && IsWindow(tooltipHwnd))
             DestroyWindow(tooltipHwnd);
         tooltipHwnd = nullptr;
@@ -487,6 +492,9 @@ int runPanel(HINSTANCE instance, std::wstring_view argStr, int show) {
     wc.lpfnWndProc = vddProc;
     wc.lpszClassName = vddClass;
     RegisterClassW(&wc);
+    wc.lpfnWndProc = wgProc;
+    wc.lpszClassName = wgClass;
+    RegisterClassW(&wc);
     dpi = GetDpiForSystem();
     readScale();
     int frameX = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
@@ -541,13 +549,19 @@ int runPanel(HINSTANCE instance, std::wstring_view argStr, int show) {
             DestroyWindow(vddWindow);
             continue;
         }
+        if (dialogs.wgWindow && (msg.hwnd == dialogs.wgWindow || IsChild(dialogs.wgWindow, msg.hwnd)) &&
+            msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && !dialogs.wgBusy) {
+            DestroyWindow(dialogs.wgWindow);
+            continue;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5) {
             refresh();
             beginDiscovery();
             continue;
         }
         if (!(portWindow && IsDialogMessageW(portWindow, &msg)) &&
-            !(vddWindow && IsDialogMessageW(vddWindow, &msg))) {
+            !(vddWindow && IsDialogMessageW(vddWindow, &msg)) &&
+            !(dialogs.wgWindow && IsDialogMessageW(dialogs.wgWindow, &msg))) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

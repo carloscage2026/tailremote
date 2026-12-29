@@ -28,6 +28,11 @@ LRESULT handlePanelTimer(HWND w, UINT_PTR timer) {
         KillTimer(w, 13);
         render();
     }
+    if (timer == 15) {
+        wgPubCopied = false;
+        KillTimer(w, 15);
+        render();
+    }
     if (timer == 11) {
         KillTimer(w, 11);
         copiedPeerDns.clear();
@@ -96,14 +101,18 @@ LRESULT handlePanelTimer(HWND w, UINT_PTR timer) {
         const float alphaH = 1.0f - std::exp(float(-dtSec * 22.0));
         const float alphaT = 1.0f - std::exp(float(-dtSec * 26.0));
         float targetT = model.directEnabled ? 1.0f : 0.0f;
+        float targetWgT = model.wgEnabled ? 1.0f : 0.0f;
         float dh = targetCardH - currentCardH;
         float dt = targetT - toggleAnim;
+        float dwg = targetWgT - wgToggleAnim;
         bool doneH = std::fabs(dh) < 0.5f;
         bool doneT = std::fabs(dt) < 0.01f;
+        bool doneWg = std::fabs(dwg) < 0.01f;
         currentCardH = doneH ? targetCardH : (currentCardH + dh * alphaH);
         toggleAnim = doneT ? targetT : (toggleAnim + dt * alphaT);
+        wgToggleAnim = doneWg ? targetWgT : (wgToggleAnim + dwg * alphaT);
 
-        float tabTarget = shareTab == ShareTab::Direct ? 1.f : 0.f;
+        float tabTarget = shareTab == ShareTab::WireGuard ? 2.f : (shareTab == ShareTab::Direct ? 1.f : 0.f);
         bool doneTab = std::fabs(tabTarget - tabAnim) < .01f;
         tabAnim = doneTab ? tabTarget : tabAnim + (tabTarget - tabAnim) * alphaT;
         if (scrollY > maxContentScroll())
@@ -112,7 +121,7 @@ LRESULT handlePanelTimer(HWND w, UINT_PTR timer) {
             layoutDevices();
             InvalidateRect(w, nullptr, FALSE);
         }
-        if (doneH && doneT && doneTab) KillTimer(w, 7);
+        if (doneH && doneT && doneWg && doneTab) KillTimer(w, 7);
     }
     if (timer == 5) {
         KillTimer(w, 5);
@@ -348,6 +357,17 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
             MessageBoxW(window, err->c_str(), T(tv::i18n::Key::AppTitle).c_str(), MB_ICONWARNING);
         }
         refresh();
+        return 0;
+    }
+    case wgDone: {
+        std::unique_ptr<std::wstring> err((std::wstring *)b);
+        if (!window || !IsWindow(w))
+            return 0;
+        if (err && !err->empty()) {
+            MessageBoxW(window, err->c_str(), L"WireGuard", MB_ICONWARNING);
+        }
+        refresh();
+        beginDiscovery(true);
         return 0;
     }
     case serviceDone: {

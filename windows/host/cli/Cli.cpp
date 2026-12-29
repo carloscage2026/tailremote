@@ -1,6 +1,7 @@
 #include "Cli.h"
 #include "CliInternal.h"
 #include "DirectNetwork.h"
+#include "wireguard/WgConfig.h"
 #include "HttpClient.h"
 #include "I18n.h"
 #include "SettingsStore.h"
@@ -9,6 +10,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 
@@ -91,6 +93,10 @@ void printHelp() {
         "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct rotate-token     Generate a new Direct Network passcode\n"
+        "  tailremote wg <subcommand>         Manage built-in app-only WireGuard mesh\n"
+        "                                     (init | on | off | status | import <file> |\n"
+        "                                      export [--private | --peer-snippet] |\n"
+        "                                      peer add | peer remove | peers)\n"
         "  tailremote display add [--width W] [--height H] [--hidpi]\n"
         "                                     Create or resize the virtual display\n"
         "  tailremote display remove          Remove the virtual display\n"
@@ -434,9 +440,237 @@ bool isCliCommand(const std::vector<std::string>& args) {
     if (args.size() < 2) return false;
     const auto& cmd = args[1];
     return cmd == "start" || cmd == "stop" || cmd == "url" || cmd == "status" ||
-           cmd == "update" || cmd == "direct" || cmd == "display" || cmd == "wake" ||
-           cmd == "help" || cmd == "--help" || cmd == "-h";
+           cmd == "update" || cmd == "direct" || cmd == "wg" || cmd == "display" ||
+           cmd == "wake" || cmd == "help" || cmd == "--help" || cmd == "-h";
 }
+
+namespace {
+std::optional<std::string> strFlag(const std::string& name, const std::vector<std::string>& args) {
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == name) return args[i + 1];
+    }
+    return std::nullopt;
+}
+bool hasFlag(const std::string& name, const std::vector<std::string>& args) {
+    for (const auto& a : args) {
+        if (a == name) return true;
+    }
+    return false;
+}
+bool readTextFileUtf8(const std::string& path, std::string& out) {
+    std::wstring wpath = i18n::toWide(path);
+    HANDLE f = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 256 * 1024) {
+        CloseHandle(f);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    bool ok = ReadFile(f, out.data(), static_cast<DWORD>(out.size()), &got, nullptr) && got == out.size();
+    CloseHandle(f);
+    if (!ok) out.clear();
+    return ok;
+}
+int printWgStatusJson(JsonVal wg) {
+    const bool enabled = wg.boolean("enabled", false);
+    const bool listening = wg.boolean("listening", false);
+    std::fprintf(stdout, "WireGuard: %s%s\n",
+                 enabled ? "enabled" : "disabled",
+                 enabled ? (listening ? " (listening)" : " (stopped)") : "");
+    if (!wg.str("address").empty()) std::fprintf(stdout, "Address:   %s\n", wg.str("address").c_str());
+    std::fprintf(stdout, "Port:      %d (HTTP %d)\n", wg.i32("listenPort", 51820), wg.i32("httpPort", 7444));
+    if (!wg.str("publicKey").empty()) std::fprintf(stdout, "PublicKey: %s\n", wg.str("publicKey").c_str());
+    if (!wg.str("error").empty()) std::fprintf(stdout, "Error:     %s\n", wg.str("error").c_str());
+    auto peers = wg["peers"];
+    if (peers.isArray() && peers.size() > 0) {
+        std::fputs("Peers:\n", stdout);
+        peers.forEachArray([](JsonVal p) {
+            std::string label = p.str("name").empty() ? p.str("publicKey").substr(0, 12) : p.str("name");
+            std::fprintf(stdout, "  - %s (%s", label.c_str(), p.boolean("connected", false) ? "connected" : "idle");
+            if (!p.str("endpoint").empty()) std::fprintf(stdout, ", %s", p.str("endpoint").c_str());
+            if (!p.str("gatewayUrl").empty()) std::fprintf(stdout, ", %s", p.str("gatewayUrl").c_str());
+            std::fputs(")\n", stdout);
+        });
+    }
+    std::fflush(stdout);
+    return 0;
+}
+int runWireGuard(const std::vector<std::string>& args) {
+    if (args.size() < 3) {
+        return fail("Usage: tailremote wg init [--address CIDR] [--port N] | on | off | status | import <file> | export [--private | --peer-snippet --endpoint HOST:PORT] | peer add --pubkey KEY --allowed CIDR [--endpoint HOST:PORT] [--psk KEY] [--name NAME] | peer remove <pubkey|name> | peers");
+    }
+    const std::string& sub = args[2];
+
+    if (sub == "status") {
+        auto res = localApi(L"GET", L"/api/wireguard", {}, 5000);
+        if (res.status == 200) {
+            auto doc = JsonDoc::parse(res.body);
+            if (doc.isObject()) return printWgStatusJson(doc.root());
+        }
+        wg::WgConfig cfg = wg::loadWgConfig();
+        std::fprintf(stdout, "WireGuard: %s (host not running)\n", cfg.enabled ? "enabled" : "disabled");
+        std::fprintf(stdout, "Address:   %s\nPort:      %d\n", cfg.address.c_str(), int(cfg.listenPort));
+        if (!cfg.publicKey.empty()) std::fprintf(stdout, "PublicKey: %s\n", cfg.publicKey.c_str());
+        std::fprintf(stdout, "Peers:     %zu\n", cfg.peers.size());
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (sub == "peers") {
+        auto res = localApi(L"GET", L"/api/peers?refresh=1", {}, 10000);
+        if (res.status != 200) {
+            return fail("TailRemote is not running. Run `tailremote start` first.");
+        }
+        auto doc = JsonDoc::parse(res.body);
+        size_t count = 0;
+        if (doc.isArray()) {
+            doc.root().forEachArray([&](JsonVal p) {
+                if (p.str("networkPath") != "wireguard") return;
+                ++count;
+                std::fprintf(stdout, "%s (%s, %dms): %s\n",
+                             p.str("name").c_str(),
+                             p.str("dns").c_str(),
+                             p.i32("latencyMs", 0),
+                             p.str("url").c_str());
+            });
+        }
+        if (count == 0) std::fputs("No reachable WireGuard peers.\n", stdout);
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (sub == "export") {
+        const bool includePriv = hasFlag("--private", args);
+        const bool peerSnippet = hasFlag("--peer-snippet", args);
+        wg::WgConfig cfg = wg::loadWgConfig();
+        if (auto res = localApi(L"GET", includePriv ? L"/api/wireguard/export?includePrivate=1" : L"/api/wireguard/export", {}, 5000);
+            res.status == 200 && !peerSnippet) {
+            std::fputs(res.body.c_str(), stdout);
+            std::fflush(stdout);
+            return 0;
+        }
+        wg::ensureWgKeys(cfg);
+        if (peerSnippet) {
+            std::string ep = strFlag("--endpoint", args).value_or("");
+            std::string name = strFlag("--name", args).value_or(deviceName());
+            std::string snip = wg::formatPeerSnippet(cfg, ep, name);
+            std::fputs(snip.c_str(), stdout);
+            std::fflush(stdout);
+            return 0;
+        }
+        std::string conf = wg::exportWgConfText(cfg, includePriv);
+        if (conf.empty()) return fail("Could not export WireGuard configuration.");
+        std::fputs(conf.c_str(), stdout);
+        std::fflush(stdout);
+        return 0;
+    }
+
+    auto payload = MutJsonDoc::object();
+    bool needOfflineSave = false;
+    wg::WgConfig offlineCfg = wg::loadWgConfig();
+
+    if (sub == "init") {
+        payload.root().set("generateKeys", true);
+        if (auto addr = strFlag("--address", args)) {
+            payload.root().set("address", *addr);
+            offlineCfg.address = *addr;
+        }
+        if (auto port = intFlag("--port", args)) {
+            payload.root().set("listenPort", *port);
+            offlineCfg.listenPort = static_cast<uint16_t>(*port);
+        }
+        if (hasFlag("--enable", args)) {
+            payload.root().set("enabled", true);
+            offlineCfg.enabled = true;
+        }
+        offlineCfg.privateKey.clear();
+        offlineCfg.publicKey.clear();
+        std::string err;
+        if (!wg::ensureWgKeys(offlineCfg, &err)) return fail(err);
+        needOfflineSave = true;
+    } else if (sub == "on") {
+        payload.root().set("enabled", true);
+        offlineCfg.enabled = true;
+        if (auto addr = strFlag("--address", args)) {
+            payload.root().set("address", *addr);
+            offlineCfg.address = *addr;
+        }
+        if (auto port = intFlag("--port", args)) {
+            payload.root().set("listenPort", *port);
+            offlineCfg.listenPort = static_cast<uint16_t>(*port);
+        }
+        wg::ensureWgKeys(offlineCfg);
+        needOfflineSave = true;
+    } else if (sub == "off") {
+        payload.root().set("enabled", false);
+        offlineCfg.enabled = false;
+        needOfflineSave = true;
+    } else if (sub == "import") {
+        if (args.size() < 4) return fail("Usage: tailremote wg import <path-to-conf>");
+        std::string text;
+        if (!readTextFileUtf8(args[3], text)) return fail("Could not read file: " + args[3]);
+        payload.root().set("importConf", text);
+        std::string err;
+        if (!wg::importWgConfText(text, offlineCfg, &err)) return fail(err);
+        needOfflineSave = true;
+    } else if (sub == "peer" && args.size() >= 4) {
+        const std::string& action = args[3];
+        if (action == "add") {
+            auto pub = strFlag("--pubkey", args);
+            auto allowed = strFlag("--allowed", args);
+            if (!pub || !allowed) return fail("Usage: tailremote wg peer add --pubkey KEY --allowed CIDR [--endpoint HOST:PORT] [--psk KEY] [--name NAME]");
+            auto pObj = payload.root().addObj("addPeer");
+            pObj.set("publicKey", *pub);
+            auto aips = pObj.addArr("allowedIps");
+            aips.push(*allowed);
+            wg::WgPeerConfig pc;
+            pc.publicKey = *pub;
+            pc.allowedIps.push_back(*allowed);
+            if (auto ep = strFlag("--endpoint", args)) { pObj.set("endpoint", *ep); pc.endpoint = *ep; }
+            if (auto psk = strFlag("--psk", args)) { pObj.set("presharedKey", *psk); pc.presharedKey = *psk; }
+            if (auto nm = strFlag("--name", args)) { pObj.set("name", *nm); pc.name = *nm; }
+            if (auto ka = intFlag("--keepalive", args)) {
+                pObj.set("persistentKeepalive", *ka);
+                pc.persistentKeepalive = static_cast<uint16_t>(std::clamp(*ka, 0, 65535));
+            }
+            bool replaced = false;
+            for (auto& existing : offlineCfg.peers) {
+                if (existing.publicKey == pc.publicKey) { existing = pc; replaced = true; break; }
+            }
+            if (!replaced) offlineCfg.peers.push_back(std::move(pc));
+            needOfflineSave = true;
+        } else if (action == "remove" && args.size() >= 5) {
+            payload.root().set("removePeer", args[4]);
+            std::erase_if(offlineCfg.peers, [&](const auto& p) {
+                return p.publicKey == args[4] || (!p.name.empty() && p.name == args[4]);
+            });
+            needOfflineSave = true;
+        } else {
+            return fail("Unknown wg peer subcommand.");
+        }
+    } else {
+        return fail("Unknown wg subcommand: " + sub);
+    }
+
+    auto res = localApi(L"POST", L"/api/wireguard", payload.dump(), 10000);
+    if (res.status == 0 && isHostNotRunningError(res.winHttpError) && needOfflineSave) {
+        std::string saveErr;
+        if (!wg::saveWgConfig(offlineCfg, &saveErr)) return fail(saveErr.empty() ? "Could not save WireGuard config." : saveErr);
+        std::fprintf(stdout, "WireGuard: %s (saved; starts on next `tailremote start`)\n", offlineCfg.enabled ? "enabled" : "disabled");
+        std::fprintf(stdout, "Address:   %s\nPublicKey: %s\n", offlineCfg.address.c_str(), offlineCfg.publicKey.c_str());
+        std::fflush(stdout);
+        return 0;
+    }
+    auto doc = JsonDoc::parse(res.body);
+    if (res.status != 200 || !doc.isObject()) {
+        std::string err = doc.isObject() ? doc.root().str("error") : "";
+        return fail(err.empty() ? "Could not update WireGuard settings." : err);
+    }
+    return printWgStatusJson(doc.root());
+}
+} // namespace
 
 int runCli(const std::vector<std::string>& args, bool attachConsole) {
     if (attachConsole) attachParentConsoleIfNeeded();
@@ -456,6 +690,7 @@ int runCli(const std::vector<std::string>& args, bool attachConsole) {
     if (cmd == "status") return cli::runStatus();
     if (cmd == "update") return runUpdate();
     if (cmd == "direct") return runDirect(args);
+    if (cmd == "wg") return runWireGuard(args);
     if (cmd == "display") return runDisplay(args);
     if (cmd == "wake") return runWake(args);
     printHelp();

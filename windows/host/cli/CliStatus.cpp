@@ -71,10 +71,17 @@ int emitStatus(const JsonDoc& statusDoc, bool includePeers) {
     const std::string directErr = directObj.str("error");
     const bool directListening = directObj.boolean("listening", directEnabled && directErr.empty());
     const bool directReady = directEnabled && directListening && directErr.empty();
+    auto wgObj = status["wireguard"];
+    const bool wgEnabled = wgObj.boolean("enabled", false);
+    const std::string wgErr = wgObj.str("error");
+    const bool wgListening = wgObj.boolean("listening", wgEnabled && wgErr.empty());
+    const bool wgReady = wgEnabled && wgListening && wgErr.empty();
 
     std::vector<std::string> actions;
-    if (url.empty() && !directReady) {
-        if (directEnabled && !directErr.empty()) {
+    if (url.empty() && !directReady && !wgReady) {
+        if (wgEnabled && !wgErr.empty()) {
+            actions.push_back(wgErr);
+        } else if (directEnabled && !directErr.empty()) {
             actions.push_back(directErr);
         } else {
             actions.push_back(netErr.empty() ? "Connect Tailscale and enable HTTPS on your tailnet." : netErr);
@@ -165,6 +172,15 @@ int emitStatus(const JsonDoc& statusDoc, bool includePeers) {
         });
     } else {
         std::fputs("Direct:   disabled\n", stdout);
+    }
+    if (wgEnabled) {
+        std::fprintf(stdout, "WireGuard: enabled (%s, udp:%d%s)\n",
+                     wgObj.str("address", "").c_str(),
+                     wgObj.i32("listenPort", 51820),
+                     wgListening ? "" : ", stopped");
+        if (!wgErr.empty()) std::fprintf(stdout, "  error: %s\n", wgErr.c_str());
+    } else {
+        std::fputs("WireGuard: disabled\n", stdout);
     }
     if (!displays.isArray() || displays.size() == 0) {
         std::fputs("Displays: none\n", stdout);

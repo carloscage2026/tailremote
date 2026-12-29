@@ -16,34 +16,40 @@ static void drawControl(int id) {
 
     if (id == SectionLabel || id == HostLabel || id == HintLabel ||
         id == DirectTitle || id == DirectSubtitle || id == NoInterface ||
+        id == WgTitle || id == WgSubtitle || id == WgPubKeyLabel ||
         id == PeersTitle || id == EmptyLabel) {
-        IDWriteTextFormat *fmt = id == HostLabel || id == DirectTitle         ? fmtHost.Get()
-                                 : id == SectionLabel || id == PeersTitle    ? fmtMedium.Get()
-                                 : id == DirectSubtitle || id == NoInterface ? fmtSmall.Get()
+        IDWriteTextFormat *fmt = id == HostLabel || id == DirectTitle || id == WgTitle ? fmtHost.Get()
+                                 : id == SectionLabel || id == PeersTitle              ? fmtMedium.Get()
+                                 : id == DirectSubtitle || id == NoInterface || id == WgSubtitle || id == WgPubKeyLabel ? fmtSmall.Get()
                                                                                         : fmtRegular.Get();
         bool isErrHint = (id == HintLabel && model.url.empty() && !model.networkError.empty()) ||
-                         (id == DirectSubtitle && !model.directError.empty());
-        COLORREF col = id == HostLabel || id == DirectTitle ? ink
-                       : isErrHint                                                         ? warnOrange
-                                                                                           : muted;
+                         (id == DirectSubtitle && !model.directError.empty()) ||
+                         (id == WgSubtitle && !model.wgError.empty());
+        COLORREF col = id == HostLabel || id == DirectTitle || id == WgTitle ? ink
+                       : isErrHint                                           ? warnOrange
+                                                                             : muted;
         bool wrapHint = (id == HintLabel && bh > px(22));
         drawText(controls[id].text, fmt, 0.0f, 0.0f, float(bw), float(bh), col,
                  DWRITE_TEXT_ALIGNMENT_LEADING, false, wrapHint);
-    } else if (id == TabTailscale || id == TabDirect) {
+    } else if (id == TabTailscale || id == TabDirect || id == TabWireGuard) {
         bool isTs = (id == TabTailscale);
-        bool selected = (isTs && shareTab == ShareTab::Tailscale) || (!isTs && shareTab == ShareTab::Direct);
+        bool isWg = (id == TabWireGuard);
+        bool selected = (isTs && shareTab == ShareTab::Tailscale) ||
+                        (!isTs && !isWg && shareTab == ShareTab::Direct) ||
+                        (isWg && shareTab == ShareTab::WireGuard);
         bool active = isTs ? (!model.url.empty() && model.networkError.empty())
+                    : isWg ? (model.wgEnabled && model.wgListening && model.wgError.empty())
                            : (model.directEnabled && model.directError.empty());
         if (!selected && hot) {
             fillRoundRect(0.0f, 0.0f, float(bw), float(bh), pxf(6.0f), btnHover, line, 0.0f, 0.0f);
         }
-        std::wstring label = isTs ? L"Tailscale" : L"LAN / VPN";
+        std::wstring label = isTs ? L"Tailscale" : (isWg ? L"WireGuard" : L"LAN / VPN");
         auto *tf = selected ? fmtTabSemiBold.Get() : fmtTabMedium.Get();
         float tw = measureTextWidth(label, tf);
         float dotD = pxf(6.0f);
-        float gap = pxf(5.0f);
+        float gap = pxf(4.5f);
         float totalW = dotD + gap + tw;
-        float startX = std::max(pxf(4.0f), (float(bw) - totalW) * 0.5f);
+        float startX = std::max(pxf(3.0f), (float(bw) - totalW) * 0.5f);
         auto dotBr = active ? makeBrush(good) : makeBrush(muted, 0.35f);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(startX + dotD * 0.5f, float(bh) * 0.5f),
                                          dotD * 0.5f, dotD * 0.5f),
@@ -52,6 +58,15 @@ static void drawControl(int id) {
                  selected ? ink : muted);
     } else if (id == DirToggle) {
         drawToggleSwitch(0.0f, 0.0f, float(bw), float(bh), toggleAnim, hot, enabled);
+    } else if (id == WgToggle) {
+        drawToggleSwitch(0.0f, 0.0f, float(bw), float(bh), wgToggleAnim, hot, enabled);
+    } else if (id == WgCopyPubKeyBtn || id == WgConfigBtn) {
+        const bool isCopied = (id == WgCopyPubKeyBtn) && wgPubCopied;
+        COLORREF fill = !enabled ? bg : isCopied ? goodPill : pressed ? tint : hot ? btnHover : card;
+        COLORREF edge = !enabled ? line : isCopied ? good : hot ? muted : line;
+        fillRoundRect(0.0f, 0.0f, float(bw), float(bh), pxf(8.0f), fill, edge, 1.0f, 1.0f);
+        drawText(controls[id].text, fmtSemiBold.Get(), pxf(6.0f), 0.0f, float(bw) - pxf(12.0f), float(bh),
+                 !enabled ? muted : isCopied ? goodText : ink, DWRITE_TEXT_ALIGNMENT_CENTER);
     } else if (id == DirPortPill) {
         auto text = controls[DirPortPill].text;
         auto *tf = fmtMono ? fmtMono.Get() : fmtSmall.Get();
@@ -126,7 +141,10 @@ static void drawControl(int id) {
         float pillW = std::min(float(bw), tw + pxf(34.0f));
         float pillL = 0.0f;
         float pillT = pxf(1.0f), pillH = float(bh) - pxf(2.0f);
-        bool ok = (!model.url.empty() || model.directEnabled) && model.displays > 0;
+        const bool tsActive = !model.url.empty() && model.networkError.empty();
+        const bool dirActive = model.directEnabled && model.directError.empty();
+        const bool wgActive = model.wgEnabled && model.wgListening && model.wgError.empty();
+        bool ok = (tsActive || dirActive || wgActive) && model.displays > 0;
         COLORREF dotCol = ok ? good : muted;
         COLORREF pillBg = highContrast ? bg : ok ? goodPill : tint;
         COLORREF pillFg = highContrast ? ink : ok ? goodText : muted;
@@ -600,7 +618,12 @@ void paint() {
         if (shareTab == ShareTab::Tailscale) {
             drawLaptopTile(pxf(36.0f), pxf(cardTopF + 15.0f), pxf(40.0f), pxf(40.0f), pxf(10.0f), false,
                            model.deviceType == "desktop");
-        } else if (model.directEnabled && cardH >= 120.0f) {
+        } else if (shareTab == ShareTab::WireGuard && model.wgEnabled && cardH >= 110.0f) {
+            auto divBr = makeBrush(dividerLine);
+            const float divY = cardTopF + (model.wgError.empty() ? 61.0f : 79.0f);
+            rt->DrawLine(D2D1::Point2F(pxf(36.0f), pxf(divY)),
+                            D2D1::Point2F(pxf(float(width - 36)), pxf(divY)), divBr.Get(), 1.0f);
+        } else if (shareTab == ShareTab::Direct && model.directEnabled && cardH >= 120.0f) {
             auto divBr = makeBrush(dividerLine);
             const float divY = cardTopF + (model.directError.empty() ? 61.0f : 103.0f);
             rt->DrawLine(D2D1::Point2F(pxf(36.0f), pxf(divY)),
@@ -619,7 +642,7 @@ void paint() {
                                             pxf(82 + cardH)-scrollY), D2D1_ANTIALIAS_MODE_ALIASED);
         for (int id : {HostLabel, HintLabel, Copy, QR, TsOpenConsole, TsGetTailscale, TsCopyAiBtn, DirectTitle, DirToggle,
                        DirectSubtitle, DirCopyAiBtn, DirPortPill, DirAddrCombo, NoInterface, DirCopyBtn, DirResetBtn,
-                       DirQrBtn})
+                       DirQrBtn, WgTitle, WgSubtitle, WgToggle, WgPubKeyLabel, WgCopyPubKeyBtn, WgConfigBtn})
             drawControl(id);
         rt->PopAxisAlignedClip();
         drawControl(PeersTitle);
@@ -646,7 +669,7 @@ void paint() {
 
         // Fixed header centered segmented tab track
         {
-            constexpr float kSegW = 178.0f, kSegH = 26.0f;
+            constexpr float kSegW = 256.0f, kSegH = 26.0f;
             float segX = float((width - int(kSegW)) / 2);
             fillRoundRect(pxf(segX), pxf(11.0f), pxf(kSegW), pxf(kSegH), pxf(8.0f), segTrack, line,
                           highContrast ? 1.0f : darkMode ? 0.35f : 0.0f, 1.0f);
@@ -659,9 +682,9 @@ void paint() {
             rt->DrawLine(D2D1::Point2F(0.0f, fy), D2D1::Point2F(pxf(float(width)), fy), dbr.Get(), 1.0f);
         }
 
-        fillRoundRect(pxf(float((width - 178) / 2 + 2) + 88 * tabAnim), pxf(13), pxf(86), pxf(22), pxf(6),
+        fillRoundRect(pxf(float((width - 256) / 2 + 2) + 84.0f * tabAnim), pxf(13), pxf(84), pxf(22), pxf(6),
                       segSelected, line, highContrast ? 1.f : darkMode ? .85f : .45f);
-        for (int id : {StatusLabel, TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
+        for (int id : {StatusLabel, TabTailscale, TabDirect, TabWireGuard, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
             drawControl(id);
         const HRESULT endHr = rt->EndDraw();
         if (SUCCEEDED(endHr)) {

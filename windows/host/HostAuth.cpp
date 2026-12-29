@@ -459,6 +459,43 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
     });
 }
 
+void registerWireGuardAuth(http::Server& srv, HostState& state) {
+    srv.set_pre_routing_handler([&state](const Req& r, Res& res) {
+        std::shared_ptr<wg::Runtime> wgRt;
+        {
+            std::lock_guard lock(state.mutex);
+            wgRt = state.wgRuntime;
+        }
+        if (r.remote_addr != "127.0.0.1" || !wgRt ||
+            !wgRt->lookupInboundPeer(r.remote_port)) {
+            replyError(res, "WireGuard peer authentication required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+        if (r.path == "/api/direct" || r.path == "/api/wireguard" ||
+            r.path == "/api/wireguard/export" || r.path == "/api/settings" ||
+            r.path == "/api/peers") {
+            replyError(res, "Local access required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+        auto host = r.get_header_value("Host");
+        if (host.empty() || r.has_header("Tailscale-Funnel-Request")) {
+            replyError(res, "WireGuard connection required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+        if (r.method != "GET" && r.method != "HEAD") {
+            const std::string origin = "http://" + host;
+            if (!originMatches(r.get_header_value("Origin"), origin)) {
+                replyError(res, "Open this action from TailRemote.", 403);
+                return http::Server::HandlerResponse::Handled;
+            }
+            if (!checkBodyLimit(r, res)) {
+                return http::Server::HandlerResponse::Handled;
+            }
+        }
+        return http::Server::HandlerResponse::Unhandled;
+    });
+}
+
 void expireAuthFailures(HostState& state) {
     const auto now = Clock::now();
     std::lock_guard lock(state.mutex);

@@ -51,6 +51,7 @@ public:
             Input::InputSink inputSink = nullptr, void* inputSinkCtx = nullptr);
     ~Session();
     bool valid() const { return transport_ != nullptr; }
+    uint16_t localPort() const { return transport_ ? tailrtc_local_port(transport_) : 0; }
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
                       std::optional<bool> showCursor = std::nullopt, std::string* err = nullptr,

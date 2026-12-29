@@ -1,5 +1,7 @@
 #pragma once
 #include "DirectNetwork.h"
+#include "wireguard/WgConfig.h"
+#include "wireguard/WgRuntime.h"
 #include "rtc/Session.h"
 #include "Tailnet.h"
 #include "transfer/Transfer.h"
@@ -20,7 +22,15 @@
 namespace tv::host_detail {
 using Req = http::Request;
 using Res = http::Response;
-struct Active { std::string owner, clientId; std::vector<std::string> hostIPs; bool direct = false; std::shared_ptr<Session> session; };
+enum class TransportMode { Tailnet, Direct, WireGuard };
+struct Active {
+    std::string owner, clientId;
+    std::vector<std::string> hostIPs;
+    bool direct = false;
+    TransportMode mode = TransportMode::Tailnet;
+    uint16_t wgRtcPort = 0;
+    std::shared_ptr<Session> session;
+};
 using SessionMap = tv::FlatMap<std::string, Active>;
 struct AuthFailures {
     tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>> byPeer;
@@ -41,6 +51,10 @@ struct HostState {
     PeerCache peerCache;
     DirectConfig directCfg;
     std::string directError;
+    wg::WgConfig wgCfg;
+    std::string wgError;
+    std::shared_ptr<wg::Runtime> wgRuntime;
+    uint16_t wgHttpPort = 0;
     std::string lastSessionError;
     std::string lastSessionErrorCode;
     uint64_t lastSessionErrorAtMs = 0;
@@ -95,8 +109,10 @@ std::string directPeerIP(const Req& req);
 bool isDirectCookieValid(const Req& req, const std::string& token);
 void registerTailnetAuth(http::Server& server, HostState& state);
 void registerDirectAuth(http::Server& srv, HostState& state);
+void registerWireGuardAuth(http::Server& srv, HostState& state);
 void expireAuthFailures(HostState& state);
-void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
-void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state);
+void writeWireGuardStatus(MutJsonVal out, const HostState& state, bool includeDetails);
+void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state, TransportMode mode = TransportMode::Tailnet);
+void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, TransportMode mode = TransportMode::Tailnet);
 void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest = {});
 } // namespace tv::host_detail
