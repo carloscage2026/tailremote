@@ -1,6 +1,7 @@
 #pragma once
 #include "HttpClient.h"
 #include "I18n.h"
+#include "Log.h"
 #include "SettingsStore.h"
 #include "Tailnet.h"
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <vector>
 #include <optional>
 #include <memory>
+#include <mutex>
 
 namespace panel {
 struct Peer {
@@ -70,6 +72,22 @@ inline uint16_t apiPort() {
 inline bool isIsolated() {
     return apiPort() != 17581;
 }
+inline void logPanelErrorThrottled(const char *tag, const std::string &msg) {
+    static std::mutex mu;
+    static std::string lastMsg;
+    static ULONGLONG lastAtMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    bool emit = false;
+    {
+        std::lock_guard lock(mu);
+        if (msg != lastMsg || lastAtMs == 0 || (now - lastAtMs) >= 10000ULL) {
+            lastMsg = msg;
+            lastAtMs = now;
+            emit = true;
+        }
+    }
+    if (emit) tv::log::warn(tag, msg);
+}
 inline std::wstring originHeader() {
     std::wstring hdr = L"Origin: http://127.0.0.1:" + std::to_wstring(apiPort()) + L"\r\n";
     if (const std::string localKey = tv::settings::readLocalKey(); !localKey.empty()) {
@@ -77,6 +95,8 @@ inline std::wstring originHeader() {
         hdr += L": ";
         hdr += tv::i18n::toWide(localKey);
         hdr += L"\r\n";
+    } else if (!isIsolated()) {
+        logPanelErrorThrottled("panel", "readLocalKey() returned empty");
     }
     return hdr;
 }
@@ -118,11 +138,23 @@ inline tv::JsonDoc request(const tv::http::Connection &connection, const wchar_t
     opts.body = body;
     opts.maxBytes = 2 * 1024 * 1024;
     auto resp = connection.send(opts);
-    if (!resp.transportOk) return fail("host unavailable");
-    if (resp.status != 200) return fail("host request failed");
-    if (resp.truncated) return fail("invalid response");
+    if (!resp.transportOk) {
+        logPanelErrorThrottled("panel", "HTTP transport failed: err=" + std::to_string(resp.winHttpError));
+        return fail("host unavailable");
+    }
+    if (resp.status != 200) {
+        logPanelErrorThrottled("panel", "HTTP non-200 status=" + std::to_string(resp.status));
+        return fail("host request failed");
+    }
+    if (resp.truncated) {
+        logPanelErrorThrottled("panel", "HTTP response truncated");
+        return fail("invalid response");
+    }
     auto doc = tv::JsonDoc::parse(resp.body);
-    if (!doc) return fail("invalid response");
+    if (!doc) {
+        logPanelErrorThrottled("panel", "HTTP invalid JSON body (len=" + std::to_string(resp.body.size()) + ")");
+        return fail("invalid response");
+    }
     return doc;
 }
 inline Snapshot fetch(std::optional<bool> setting) {
@@ -130,8 +162,10 @@ inline Snapshot fetch(std::optional<bool> setting) {
     s.writeFailed = setting.has_value();
     s.remoteUnlock = serviceInstalled();
     auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 2000, 4000);
-    if (!conn)
+    if (!conn) {
+        logPanelErrorThrottled("panel", "fetch(/api/status) connectDirect failed");
         return s;
+    }
     if (setting) {
         auto body = tv::MutJsonDoc::object();
         body.root().set("launchAtLogin", *setting);
@@ -213,7 +247,10 @@ inline std::optional<std::wstring> updateDirect(const std::string &payload) {
 }
 inline std::optional<std::wstring> updateWireGuard(const std::string &payload) {
     auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 3000, 10000);
-    if (!conn) return L"Host unavailable";
+    if (!conn) {
+        tv::log::warn("panel", "POST /api/wireguard connectDirect failed");
+        return L"Host unavailable";
+    }
     tv::http::RequestOptions opts;
     opts.method = L"POST";
     opts.path = L"/api/wireguard";
@@ -222,10 +259,18 @@ inline std::optional<std::wstring> updateWireGuard(const std::string &payload) {
     opts.body = payload;
     opts.maxBytes = 256 * 1024;
     auto resp = conn.send(opts);
-    if (!resp.transportOk) return L"Host unavailable";
+    if (!resp.transportOk) {
+        tv::log::warn("panel", "POST /api/wireguard transport failed: winHttpErr=" + std::to_string(resp.winHttpError));
+        return L"Host unavailable";
+    }
     if (resp.status == 200) return std::nullopt;
     auto doc = tv::JsonDoc::parse(resp.body);
-    if (doc.isObject() && !doc.root().str("error").empty()) return wide(doc.root().str("error"));
+    if (doc.isObject() && !doc.root().str("error").empty()) {
+        std::string err = doc.root().str("error");
+        tv::log::warn("panel", "POST /api/wireguard status=" + std::to_string(resp.status) + " err=" + err);
+        return wide(err);
+    }
+    tv::log::warn("panel", "POST /api/wireguard status=" + std::to_string(resp.status));
     return L"Could not update WireGuard settings";
 }
 inline std::string fetchWireGuardConf(bool includePrivate) {
@@ -288,8 +333,13 @@ inline std::optional<std::vector<Peer>> discover(bool refresh = false) {
     opts.headers = headers.c_str();
     opts.maxBytes = 2 * 1024 * 1024;
     auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 30000);
-    if (!resp.transportOk || resp.truncated || resp.status != 200)
+    if (!resp.transportOk || resp.truncated || resp.status != 200) {
+        logPanelErrorThrottled("panel", "discover(/api/peers) failed: ok=" + std::to_string(resp.transportOk ? 1 : 0) +
+                                            " status=" + std::to_string(resp.status) +
+                                            " trunc=" + std::to_string(resp.truncated ? 1 : 0) +
+                                            " winHttpErr=" + std::to_string(resp.winHttpError));
         return {};
+    }
     auto peersDoc = tv::JsonDoc::parse(resp.body);
     if (!peersDoc)
         return {};

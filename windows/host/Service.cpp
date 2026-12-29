@@ -1,4 +1,6 @@
 #include "Service.h"
+#include "I18n.h"
+#include "Log.h"
 #include "SetupError.h"
 #include "media/DesktopSync.h"
 #include "Firewall.h"
@@ -109,8 +111,12 @@ HANDLE launchHostInSession(DWORD sessionId) {
     PROCESS_INFORMATION pi{};
     if (!CreateProcessAsUserW(dupToken, nullptr, cmd.data(), nullptr, nullptr, FALSE,
                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, dir.c_str(), &si, &pi)) {
+        log::error("service", "CreateProcessAsUserW(--host) failed for session=" + std::to_string(sessionId) +
+                                  " err=" + std::to_string(GetLastError()));
         return nullptr;
     }
+    log::info("service", "launched --host pid=" + std::to_string(pi.dwProcessId) +
+                             " session=" + std::to_string(sessionId));
     CloseHandle(pi.hThread);
     return pi.hProcess;
 }
@@ -126,6 +132,7 @@ void logChildExit(DWORD pid, DWORD sessionId, bool hasExitCode, DWORD exitCode, 
     }
     std::wstring dbg = std::wstring(buf) + L"\n";
     OutputDebugStringW(dbg.c_str());
+    log::error("service", i18n::toUtf8(buf));
     if (HANDLE eventLog = RegisterEventSourceW(nullptr, kServiceName)) {
         const WORD eventType = (hasExitCode && exitCode == 0) ? EVENTLOG_WARNING_TYPE : EVENTLOG_ERROR_TYPE;
         LPCWSTR strings[1] = { buf };
@@ -221,6 +228,7 @@ VOID WINAPI serviceMain(DWORD, LPWSTR*) {
     }
 
     reportStatus(SERVICE_RUNNING);
+    log::info("service", "TailRemote service running");
     ensureFirewallRules(fs::join(executableDirectory(), L"TailRemote.exe"));
     WinHandle sasEvt{ensureSoftwareSasPolicy() ? createSystemOnlyEvent(kSasEventName) : nullptr};
 
@@ -278,6 +286,7 @@ VOID WINAPI serviceMain(DWORD, LPWSTR*) {
     }
 
     stopChild(child, childStopEvt);
+    log::info("service", "TailRemote service stopping");
     gServiceStop = nullptr;
     gSessionEvent = nullptr;
     reportStatus(SERVICE_STOPPED);

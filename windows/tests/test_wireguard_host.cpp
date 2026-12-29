@@ -5,6 +5,8 @@
 #include "wireguard/WgConfig.h"
 #include "wireguard/WgRuntime.h"
 #include "wireguard/WgSdpRewrite.h"
+#include "Log.h"
+#include "WinFs.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -214,6 +216,9 @@ int testTwoNodeE2E() {
     // Node B internal HTTP server secured by registerWireGuardAuth
     host_detail::HostState stateB;
     stateB.wgCfg = cfgB;
+    stateB.sessions.emplace(
+        "00000000-0000-0000-0000-000000000001",
+        host_detail::Active{"other-owner", "", {}, false, host_detail::TransportMode::WireGuard, 0, nullptr});
     http::Server srvB;
     CHECK(srvB.wsaOk(), "srvB wsaOk");
     host_detail::registerWireGuardAuth(srvB, stateB);
@@ -227,6 +232,7 @@ int testTwoNodeE2E() {
         d.root().set("sessionID", "sess-1").set("sdp", makeMockAnswerSdp("10.77.0.2", mockRtc.port));
         host_detail::reply(res, d);
     });
+    host_detail::registerSessionRoutes(srvB, false, stateB, host_detail::TransportMode::WireGuard);
     int localHttpB = srvB.bind_to_any_port("127.0.0.1");
     CHECK(localHttpB > 0, "srvB bound");
     std::thread thB([&srvB] { srvB.listen_after_bind(); });
@@ -259,6 +265,13 @@ int testTwoNodeE2E() {
     auto peers = rtA.discoverPeers(true);
     CHECK(peers.size() == 1, "Node A discovers Node B");
     CHECK(peers[0].name == "Node B" && peers[0].networkPath == "wireguard", "discovered peer metadata");
+
+    // 2b. Regression: sessionRoute over WireGuard must not recursively lock state.mutex in ownerOf().
+    int sessStatus = 0;
+    std::string sessBody;
+    CHECK(rtA.httpGet("10.77.0.2", httpPort, "/api/sessions/00000000-0000-0000-0000-000000000001/stats", 3000,
+                      sessStatus, sessBody) && sessStatus == 404,
+          "WG sessionRoute returned 404 without recursive mutex lock crash");
     uint16_t gwPort = rtA.ensureGatewayPort("10.77.0.2");
     CHECK(gwPort > 0, "gateway port allocated");
 
@@ -404,6 +417,79 @@ int testThreeNodeHubE2E() {
     return 0;
 }
 
+int testConcurrentStopStress() {
+    auto cfg = wg::WgConfig{};
+    wg::ensureWgKeys(cfg);
+    cfg.enabled = true;
+    cfg.address = "10.77.0.10/24";
+    cfg.listenPort = 0;
+    wg::WgPeerConfig peer;
+    wg::WgConfig peerCfg;
+    wg::ensureWgKeys(peerCfg);
+    peer.name = "Peer";
+    peer.publicKey = peerCfg.publicKey;
+    peer.endpoint = "127.0.0.1:59999";
+    peer.allowedIps = {"10.77.0.11/32"};
+    cfg.peers.push_back(peer);
+
+    auto rt = std::make_shared<wg::Runtime>();
+    std::atomic_bool done{false};
+    std::vector<std::thread> readers;
+    readers.emplace_back([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            (void)rt->statusSnapshot();
+            (void)rt->lookupInboundPeer(12345);
+            rt->registerSessionUdpPort(45000);
+            rt->unregisterSessionUdpPort(45000);
+        }
+    });
+    readers.emplace_back([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            (void)rt->ensureGatewayPort("10.77.0.11");
+            int st = 0;
+            std::string body;
+            (void)rt->httpGet("10.77.0.11", 7444, "/api/device", 150, st, body);
+        }
+    });
+    readers.emplace_back([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            (void)rt->discoverPeers(true);
+        }
+    });
+
+    for (int i = 0; i < 6; ++i) {
+        CHECK(rt->start(cfg, {0, true}), "stress start");
+        Sleep(25);
+        rt->stop();
+    }
+    done.store(true, std::memory_order_relaxed);
+    for (auto& t : readers) t.join();
+    std::printf("test_wireguard_host: concurrent start/stop stress PASSED\n");
+    return 0;
+}
+
+int testRuntimeLogAndRotation() {
+    std::wstring dir = fs::join(fs::tempDirectory(), L"tr-log-test-" + std::to_wstring(GetCurrentProcessId()));
+    fs::removeAll(dir);
+    std::wstring logFile = fs::join(dir, L"tailremote.log");
+    log::init("test", logFile);
+    CHECK(log::isInitialized(), "log initialized");
+    CHECK(log::path() == logFile, "log path matches override");
+    log::info("wg", "hello\r\nworld");
+
+    std::string chunk(1024, 'x');
+    for (int i = 0; i < 4200; ++i) {
+        log::info("rot", chunk);
+    }
+    log::shutdown();
+    uint64_t activeSz = 0, backupSz = 0;
+    CHECK(fs::fileSize(logFile, activeSz) && activeSz > 0, "active log exists");
+    CHECK(fs::fileSize(logFile + L".1", backupSz) && backupSz >= 4ull * 1024ull * 1024ull, "backup log rotated");
+    fs::removeAll(dir);
+    std::printf("test_wireguard_host: runtime log & rotation PASSED\n");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -413,6 +499,8 @@ int main() {
     if (testConfigAndSdp() != 0) rc = 1;
     else if (testTwoNodeE2E() != 0) rc = 1;
     else if (testThreeNodeHubE2E() != 0) rc = 1;
+    else if (testConcurrentStopStress() != 0) rc = 1;
+    else if (testRuntimeLogAndRotation() != 0) rc = 1;
     WSACleanup();
     if (rc == 0) std::printf("test_wireguard_host: ALL PASSED\n");
     return rc;

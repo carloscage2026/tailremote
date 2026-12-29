@@ -23,6 +23,10 @@ typedef struct tcp_sim_s {
     int drop_every;
     int tx_seq;
     int server_conn;
+    int abort_on_accept;
+    int aborted_count;
+    int zero_ip_emitted;
+    int inject_payload_on_third_ack;
     uint8_t *rx_buf;
     size_t rx_len;
     size_t rx_cap;
@@ -45,15 +49,51 @@ static void sim_enqueue(tcp_sim_t *s, uint32_t target, const uint8_t *pkt, size_
     s->count++;
 }
 
+static uint16_t test_csum_acc(uint32_t sum, const uint8_t *data, size_t len)
+{
+    while (len > 1) { sum += ((uint32_t)data[0] << 8) | data[1]; data += 2; len -= 2; }
+    if (len == 1) sum += (uint32_t)data[0] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
 static void a_send_ip(void *ud, const uint8_t *pkt, size_t len, uint64_t now_ms)
 {
     (void)now_ms;
-    sim_enqueue((tcp_sim_t *)ud, 1, pkt, len);
+    tcp_sim_t *s = (tcp_sim_t *)ud;
+    if (s->inject_payload_on_third_ack && len == 40 && pkt[9] == 6 && pkt[33] == 0x10) {
+        /* Mutate the 3rd handshake ACK to also carry "hi" payload + FIN. */
+        uint8_t mod[42];
+        memcpy(mod, pkt, 40);
+        mod[2] = 0; mod[3] = 42;
+        mod[10] = mod[11] = 0;
+        uint16_t ipcs = test_csum_acc(0, mod, 20);
+        mod[10] = (uint8_t)(ipcs >> 8); mod[11] = (uint8_t)ipcs;
+        mod[33] = 0x11; /* FIN|ACK */
+        mod[40] = 'h'; mod[41] = 'i';
+        mod[36] = mod[37] = 0;
+        uint32_t psum = 0;
+        psum += ((uint32_t)mod[12] << 8) | mod[13];
+        psum += ((uint32_t)mod[14] << 8) | mod[15];
+        psum += ((uint32_t)mod[16] << 8) | mod[17];
+        psum += ((uint32_t)mod[18] << 8) | mod[19];
+        psum += 6u + 22u;
+        uint16_t tcpcs = test_csum_acc(psum, mod + 20, 22);
+        mod[36] = (uint8_t)(tcpcs >> 8); mod[37] = (uint8_t)tcpcs;
+        s->inject_payload_on_third_ack = 0;
+        sim_enqueue(s, 1, mod, sizeof(mod));
+        return;
+    }
+    sim_enqueue(s, 1, pkt, len);
 }
 static void b_send_ip(void *ud, const uint8_t *pkt, size_t len, uint64_t now_ms)
 {
     (void)now_ms;
-    sim_enqueue((tcp_sim_t *)ud, 0, pkt, len);
+    tcp_sim_t *s = (tcp_sim_t *)ud;
+    if (len >= 20 && pkt[16] == 0 && pkt[17] == 0 && pkt[18] == 0 && pkt[19] == 0) {
+        s->zero_ip_emitted++;
+    }
+    sim_enqueue(s, 0, pkt, len);
 }
 static void b_udp_recv(void *ud, uint32_t src_ip, uint16_t src_port, uint16_t dst_port, const uint8_t *data, size_t len)
 {
@@ -68,7 +108,14 @@ static void b_udp_recv(void *ud, uint32_t src_ip, uint16_t src_port, uint16_t ds
 static void b_tcp_accept(void *ud, int conn_id, uint32_t remote_ip, uint16_t remote_port, uint16_t local_port)
 {
     (void)remote_ip; (void)remote_port; (void)local_port;
-    ((tcp_sim_t *)ud)->server_conn = conn_id;
+    tcp_sim_t *s = (tcp_sim_t *)ud;
+    if (s->abort_on_accept) {
+        s->abort_on_accept = 0;
+        s->aborted_count++;
+        tailwg_net_tcp_abort(s->b, conn_id, 9000);
+        return;
+    }
+    s->server_conn = conn_id;
 }
 static void noop_evt(void *ud, int conn_id, uint32_t evts)
 {
@@ -161,6 +208,40 @@ int main(void)
 
     CHECK(sim.rx_len == total, "did not receive full 2 MiB stream under 5% loss");
     CHECK(memcmp(src, sim.rx_buf, total) == 0, "2 MiB stream byte mismatch");
+
+    /* 3. Regression: on_tcp_accept calling tailwg_net_tcp_abort on a piggybacked FIN+ACK+payload
+          must return immediately and never fall through onto the freed TCP_ST_FREE slot. */
+    sim.drop_every = 0;
+    sim.abort_on_accept = 1;
+    sim.inject_payload_on_third_ack = 1;
+    sim.zero_ip_emitted = 0;
+    sim.server_conn = -1;
+    int doomed = tailwg_net_tcp_connect(sim.a, sim.ip_b, 7444, now + 100);
+    CHECK(doomed >= 0, "regression connect failed");
+    for (int i = 0; i < 10; i++) {
+        now += 20;
+        sim_pump(&sim, now);
+    }
+    CHECK(sim.aborted_count == 1, "expected abort on accept");
+    CHECK(sim.zero_ip_emitted == 0, "freed TCP_ST_FREE slot must not emit packets to 0.0.0.0");
+
+    /* Verify subsequent connection reuses the slot cleanly. */
+    int healthy = tailwg_net_tcp_connect(sim.a, sim.ip_b, 7444, now + 100);
+    CHECK(healthy >= 0, "slot reuse connect failed");
+    for (int i = 0; i < 10 && sim.server_conn < 0; i++) {
+        now += 20;
+        sim_pump(&sim, now);
+    }
+    CHECK(sim.server_conn >= 0, "slot reuse accept failed");
+    const uint8_t msg[] = "after-abort";
+    CHECK(tailwg_net_tcp_send(sim.a, healthy, msg, sizeof(msg) - 1, now) == (int)(sizeof(msg) - 1), "reuse send failed");
+    for (int i = 0; i < 10; i++) {
+        now += 20;
+        sim_pump(&sim, now);
+    }
+    uint8_t check_buf[32];
+    int got = tailwg_net_tcp_recv(sim.b, sim.server_conn, check_buf, sizeof(check_buf), now);
+    CHECK(got == (int)(sizeof(msg) - 1) && memcmp(check_buf, msg, sizeof(msg) - 1) == 0, "reuse payload mismatch");
 
     free(src);
     free(sim.rx_buf);

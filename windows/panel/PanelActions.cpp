@@ -320,6 +320,7 @@ void pumpDirectToggleQueue() {
 }
 
 void toggleDirectOptimistic(bool next) {
+    tv::log::info("panel", std::string("DirToggle -> ") + (next ? "on" : "off"));
     model.directEnabled = next;
     model.directError.clear();
     desiredDirectEnabled = next;
@@ -327,6 +328,32 @@ void toggleDirectOptimistic(bool next) {
         DestroyWindow(portWindow);
     render();
     pumpDirectToggleQueue();
+}
+
+void pumpWgToggleQueue() {
+    if (wgToggleInFlight || !desiredWgEnabled.has_value())
+        return;
+    bool target = *desiredWgEnabled;
+    desiredWgEnabled.reset();
+    wgToggleInFlight = true;
+    HWND owner = window;
+    std::thread([owner, target] {
+        auto doc = tv::MutJsonDoc::object();
+        doc.root().set("enabled", target);
+        auto err = updateWireGuard(doc.dump());
+        auto *ptr = err ? new std::wstring(*err) : nullptr;
+        if (!PostMessageW(owner, wgToggleStepDone, target ? 1 : 0, (LPARAM)ptr))
+            delete ptr;
+    }).detach();
+}
+
+void toggleWgOptimistic(bool next) {
+    tv::log::info("panel", std::string("WgToggle -> ") + (next ? "on" : "off"));
+    model.wgEnabled = next;
+    model.wgError.clear();
+    desiredWgEnabled = next;
+    render();
+    pumpWgToggleQueue();
 }
 
 void sendDirectAction(std::string payload) {
@@ -478,7 +505,15 @@ void wakePeerAt(size_t i) {
 }
 
 void activate(int id) {
-    if (!id || !controls[id].visible || !controls[id].enabled) return;
+    if (!id || !controls[id].visible || !controls[id].enabled) {
+        if (id == DirToggle || id == WgToggle || id == WgConfigBtn) {
+            tv::log::warn("panel", "click ignored: id=" + std::to_string(id) +
+                                       " visible=" + std::to_string(id > 0 && controls[id].visible ? 1 : 0) +
+                                       " enabled=" + std::to_string(id > 0 && controls[id].enabled ? 1 : 0) +
+                                       " reachable=" + std::to_string(model.reachable ? 1 : 0));
+        }
+        return;
+    }
     if (id >= FirstPeer) {
         size_t idx = size_t(id - FirstPeer);
         if (idx < peers.size() && !peers[idx].available) {
@@ -585,12 +620,7 @@ void activate(int id) {
         return;
     }
     case WgToggle: {
-        model.wgEnabled = !model.wgEnabled;
-        model.wgError.clear();
-        render();
-        auto doc = tv::MutJsonDoc::object();
-        doc.root().set("enabled", model.wgEnabled);
-        sendWireGuardAction(doc.dump());
+        toggleWgOptimistic(!model.wgEnabled);
         return;
     }
     case WgCopyPubKeyBtn: {

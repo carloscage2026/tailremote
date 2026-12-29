@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include "Host.h"
 #include "HostInternal.h"
+#include "Log.h"
 #include "mdns/DirectMdns.h"
 #include "DisplayModes.h"
 #include "Firewall.h"
@@ -242,9 +243,17 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             current.authority.clear();
             current.error = res.error;
         }
+        std::string prevAuth, prevErr;
         {
             std::lock_guard lock(mutex);
+            prevAuth = net.authority;
+            prevErr = net.error;
             net = std::move(current);
+        }
+        if (!test && (prevAuth != net.authority || prevErr != net.error)) {
+            log::info("tailnet", "state changed: authority=" +
+                                     (net.authority.empty() ? std::string("(none)") : net.authority) +
+                                     (net.error.empty() ? std::string() : (" error=" + net.error)));
         }
         syncMdns();
     };
@@ -275,10 +284,26 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     };
     using Clock = std::chrono::steady_clock;
     state.local = [&state](const Req& r){
-        return r.get_header_value("Host") == state.localHost &&
-               !r.has_header("X-Forwarded-For") &&
-               !state.localKey.empty() &&
-               constantTimeEqual(r.get_header_value(settings::kLocalKeyHeader), state.localKey);
+        static std::atomic<uint64_t> lastRejectLogMs{0};
+        const std::string host = r.get_header_value("Host");
+        const char* reason = nullptr;
+        if (host != state.localHost) reason = "host-mismatch";
+        else if (r.has_header("X-Forwarded-For")) reason = "x-forwarded-for";
+        else if (state.localKey.empty()) reason = "server-key-empty";
+        else {
+            const std::string provided = r.get_header_value(settings::kLocalKeyHeader);
+            if (provided.empty()) reason = "header-missing";
+            else if (!constantTimeEqual(provided, state.localKey)) reason = "key-mismatch";
+        }
+        if (!reason) return true;
+        const uint64_t now = GetTickCount64();
+        uint64_t prev = lastRejectLogMs.load(std::memory_order_relaxed);
+        if (!state.test && (prev == 0 || (now - prev) >= 5000ULL)) {
+            lastRejectLogMs.store(now, std::memory_order_relaxed);
+            log::warn("auth", std::string("local check rejected: reason=") + reason +
+                                  " path=" + r.path + " host=" + host + " expected=" + state.localHost);
+        }
+        return false;
     };
     registerTailnetAuth(server, state);
     updaterMgr.setOnStateChanged([&](const updater::RemoteSnapshot& snap) {
@@ -380,16 +405,19 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                 std::lock_guard lock(mutex);
                 wgError = keyErr.empty() ? "Invalid WireGuard configuration" : keyErr;
                 if (applyErr) *applyErr = wgError;
+                log::error("wg", "ensureWgKeys failed: " + wgError);
                 return false;
             }
         }
         if (persist && !wg::saveWgConfig(cfg, applyErr)) {
+            log::error("wg", "saveWgConfig failed: " + (applyErr && !applyErr->empty() ? *applyErr : std::string("unknown")));
             return false;
         }
         if (!cfg.enabled) {
             std::lock_guard lock(mutex);
             wgCfg = cfg;
             wgError.clear();
+            log::info("wg", "disabled");
             return true;
         }
 
@@ -400,6 +428,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             std::lock_guard lock(mutex);
             wgCfg = cfg;
             wgError = err;
+            log::error("wg", err);
             return false;
         }
         registerWireGuardAuth(*srv, state);
@@ -411,6 +440,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             std::lock_guard lock(mutex);
             wgCfg = cfg;
             wgError = err;
+            log::error("wg", err);
             return false;
         }
         state.wgHttpPort = static_cast<uint16_t>(localPort);
@@ -430,6 +460,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             wgCfg = cfg;
             wgError = rtErr.empty() ? "Could not start WireGuard runtime" : rtErr;
             if (applyErr) *applyErr = wgError;
+            log::error("wg", "runtime start failed: " + wgError);
             return false;
         }
 
@@ -441,6 +472,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         wgHttpServer = std::move(srv);
         wgHttpThread = std::move(nextThread);
+        log::info("wg", "applied enabled=1 localHttpBridge=" + std::to_string(localPort));
         return true;
     };
 
@@ -600,7 +632,14 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             const bool revokeDirect = (!next.enabled && prev.enabled) || (next.token != prev.token);
             std::string applyErr;
             bool applied = false;
+            const uint64_t t0 = GetTickCount64();
             const bool ok = applyDirectConfigLocked(next, !test, &applyErr, &applied);
+            log::info("direct", std::string("POST /api/direct enabled=") + (next.enabled ? "1" : "0") +
+                                    " port=" + std::to_string(next.port) +
+                                    " ok=" + (ok ? "1" : "0") +
+                                    " applied=" + (applied ? "1" : "0") +
+                                    " elapsed=" + std::to_string(GetTickCount64() - t0) + "ms" +
+                                    (applyErr.empty() ? std::string() : (" err=" + applyErr)));
             if (applied && revokeDirect) {
                 std::lock_guard lock(mutex);
                 for (auto it = sessions.begin(); it != sessions.end(); ) {
@@ -725,7 +764,14 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                 }
             }
             std::string applyErr;
-            if (!applyWgConfigLocked(next, !test, &applyErr)) {
+            const uint64_t t0 = GetTickCount64();
+            const bool ok = applyWgConfigLocked(next, !test, &applyErr);
+            log::info("wg", std::string("POST /api/wireguard enabled=") + (next.enabled ? "1" : "0") +
+                                " peers=" + std::to_string(next.peers.size()) +
+                                " ok=" + (ok ? "1" : "0") +
+                                " elapsed=" + std::to_string(GetTickCount64() - t0) + "ms" +
+                                (applyErr.empty() ? std::string() : (" err=" + applyErr)));
+            if (!ok) {
                 auto doc = MutJsonDoc::object();
                 std::lock_guard lock(mutex);
                 writeWireGuardStatus(doc.root(), state, true);
@@ -742,18 +788,27 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     else if (!server.bind_to_port("127.0.0.1", state.port)) state.port = -1;
     if (state.port <= 0) {
         if (errOut) *errOut = "TailRemote port is already in use";
+        log::error("host", "failed to bind local API port");
         return false;
     }
     state.localHost = "127.0.0.1:" + std::to_string(state.port);
+    log::info("host", "listening on " + state.localHost +
+                          " directEnabled=" + (directCfg.enabled ? "1" : "0") +
+                          " wgEnabled=" + (wgCfg.enabled ? "1" : "0"));
     if (!test && directCfg.enabled) {
         std::lock_guard dlock(directServerMutex);
-        if (!applyDirectConfigLocked(directCfg, false)) {
+        std::string initDirErr;
+        if (!applyDirectConfigLocked(directCfg, false, &initDirErr)) {
             directBindPending.store(true, std::memory_order_release);
+            log::warn("direct", "initial bind deferred: " + (initDirErr.empty() ? std::string("unknown") : initDirErr));
         }
     }
     if (!test && wgCfg.enabled) {
         std::lock_guard wlock(wgServerMutex);
-        applyWgConfigLocked(wgCfg, false);
+        std::string initWgErr;
+        if (!applyWgConfigLocked(wgCfg, false, &initWgErr)) {
+            log::warn("wg", "initial start failed: " + (initWgErr.empty() ? std::string("unknown") : initWgErr));
+        }
     }
     rtc.startHevcProbe();
     if (test) refresh();
@@ -875,6 +930,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     });
     if (options && options->listening) options->listening(state.port);
     server.listen_after_bind();
+    log::info("host", "HTTP server loop returned; shutting down");
     stopWgServer();
     stopDirectServer();
     maintenance.request_stop();

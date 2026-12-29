@@ -877,20 +877,25 @@ int tailwg_engine_send_ip(tailwg_engine_t *eng, const uint8_t *ip_pkt, size_t le
         return -1;
     }
     wg_peer_t *peer = &eng->peers[peer_idx];
+    const uint64_t rekey_after = peer->cur.is_initiator
+                                     ? WG_REKEY_AFTER_TIME_MS
+                                     : (WG_REKEY_AFTER_TIME_MS + 10000ULL);
     int need_rekey = (!peer->cur.valid) ||
-                     (now_ms >= peer->cur.created_ms && (now_ms - peer->cur.created_ms) >= WG_REKEY_AFTER_TIME_MS);
+                     (now_ms >= peer->cur.created_ms && (now_ms - peer->cur.created_ms) >= rekey_after);
     if (peer->cur.valid && peer->endpoint.valid &&
         !(now_ms >= peer->cur.created_ms && (now_ms - peer->cur.created_ms) >= WG_REJECT_AFTER_TIME_MS)) {
         send_transport_packet(eng, peer, ip_pkt, len, now_ms);
-        if (need_rekey && peer->cur.is_initiator &&
-            (peer->last_rekey_attempt_ms == 0 || (now_ms - peer->last_rekey_attempt_ms) >= WG_REKEY_TIMEOUT_MS)) {
+        if (need_rekey &&
+            (peer->last_rekey_attempt_ms == 0 ||
+             (now_ms >= peer->last_rekey_attempt_ms && (now_ms - peer->last_rekey_attempt_ms) >= WG_REKEY_TIMEOUT_MS))) {
             send_handshake_initiation(eng, peer, now_ms);
         }
         return 0;
     }
     pending_push(peer, ip_pkt, len);
     if (peer->endpoint.valid &&
-        (peer->last_rekey_attempt_ms == 0 || (now_ms - peer->last_rekey_attempt_ms) >= WG_REKEY_TIMEOUT_MS)) {
+        (peer->last_rekey_attempt_ms == 0 ||
+         (now_ms >= peer->last_rekey_attempt_ms && (now_ms - peer->last_rekey_attempt_ms) >= WG_REKEY_TIMEOUT_MS))) {
         send_handshake_initiation(eng, peer, now_ms);
     }
     return 0;

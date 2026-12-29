@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "HostInternal.h"
+#include "Log.h"
 #include "WinFs.h"
 #include <iphlpapi.h>
 #include <tlhelp32.h>
@@ -271,6 +272,17 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
         }
         if (!allowed || r.has_header("Tailscale-Funnel-Request") ||
             (r.method != "GET" && r.method != "HEAD" && r.get_header_value("Origin") != (hostLocal ? "http://" : "https://") + host)) {
+            if (!state.test && (r.path == "/api/status" || r.path == "/api/wireguard" || r.path == "/api/direct")) {
+                static std::atomic<uint64_t> lastAuthWarnMs{0};
+                const uint64_t now = GetTickCount64();
+                const uint64_t prev = lastAuthWarnMs.load(std::memory_order_relaxed);
+                if (prev == 0 || (now - prev) >= 5000ULL) {
+                    lastAuthWarnMs.store(now, std::memory_order_relaxed);
+                    log::warn("auth", "tailnet pre-route rejected (403): path=" + r.path +
+                                          " method=" + r.method + " hostLocal=" + (hostLocal ? "1" : "0") +
+                                          " allowed=" + (allowed ? "1" : "0"));
+                }
+            }
             replyError(res, "Private same-origin connection required", 403);
             return http::Server::HandlerResponse::Handled;
         }

@@ -87,7 +87,9 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> acquireImpl() const;
+    mutable std::mutex implMu_;
+    std::shared_ptr<Impl> impl_;
     std::atomic_bool running_{false};
     std::atomic<uint16_t> boundUdpPort_{0};
 };

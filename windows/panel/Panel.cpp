@@ -22,6 +22,8 @@ std::wstring directQrText;
 int directAddrIndex = 0;
 bool directToggleInFlight = false;
 std::optional<bool> desiredDirectEnabled;
+bool wgToggleInFlight = false;
+std::optional<bool> desiredWgEnabled;
 float currentCardH = 124.0f, targetCardH = 124.0f;
 float toggleAnim = 0.0f;
 float wgToggleAnim = 0.0f;

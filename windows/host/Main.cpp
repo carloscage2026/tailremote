@@ -5,6 +5,7 @@
 #include "Host.h"
 #include "I18n.h"
 #include "Json.h"
+#include "Log.h"
 #include "Service.h"
 #include "SettingsStore.h"
 #include "Tailnet.h"
@@ -444,6 +445,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
             }
             if (wargc >= 2 && std::wstring_view(wargv[1]) == L"--panel") {
                 LocalFree(wargv);
+                tv::log::init("panel");
                 return tv::runPanel(instance, args ? args : L"", show);
             }
             if (wargc >= 2 && std::wstring_view(wargv[1]) == L"--apply-update") {
@@ -468,20 +470,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     auto cliArgs = tv::commandLineArgs();
     if (tv::isCliCommand(cliArgs)) return tv::runCli(cliArgs, true);
     std::wstring_view arg(args ? args : L"");
-    if (arg == L"--service") return tv::runService();
+    if (arg == L"--service") {
+        tv::log::init("service");
+        return tv::runService();
+    }
     if (arg == L"--install-service") return tv::installService();
     if (arg == L"--uninstall-service") return tv::uninstallService();
     if (arg == L"--start-service") return tv::startService();
     if (arg == L"--request-start-service") return tv::requestStartService();
     if (arg == L"--host") {
+        tv::log::init("host");
         tv::allowHighTimerResolution();
         HANDLE single = CreateMutexW(nullptr, FALSE, L"Global\\TailRemote.Host");
-        if (!single) return 1;
-        if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(single); return 0; }
+        if (!single) {
+            tv::log::error("main", "CreateMutex(Global\\TailRemote.Host) failed: err=" + std::to_string(GetLastError()));
+            return 1;
+        }
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            tv::log::info("main", "Global\\TailRemote.Host already running; exiting");
+            CloseHandle(single);
+            return 0;
+        }
         HANDLE stopEvt = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\TailRemote.ServiceStop");
         std::thread watcher([stopEvt] {
             if (!stopEvt) return;
             WaitForSingleObject(stopEvt, INFINITE);
+            tv::log::info("main", "service stop event signaled");
             quitting = true;
             CloseHandle(stopEvt);
         });
@@ -489,8 +503,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         RoInitialize(RO_INIT_MULTITHREADED);
         std::string err;
         if (!tv::serve(false, quitting, nullptr, nullptr, nullptr, &err)) {
+            tv::log::error("main", "serve() failed: " + err);
             OutputDebugStringA(err.c_str());
             result = 1;
+        } else {
+            tv::log::info("main", "serve() exited cleanly");
         }
         RoUninitialize();
         quitting = true;
@@ -501,6 +518,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
 
     const bool managedService = tv::serviceManaged();
     const bool serviceMode = managedService || isServiceHostRunning();
+    tv::log::init(serviceMode ? "tray" : "standalone");
+    tv::log::info("main", std::string("startup: managedService=") + (managedService ? "1" : "0") +
+                              " serviceMode=" + (serviceMode ? "1" : "0"));
     HANDLE hostSingle = nullptr;
     if (!serviceMode) {
         hostSingle = CreateMutexW(nullptr, FALSE, L"Local\\TailRemote.Host");
@@ -546,10 +566,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
             RoInitialize(RO_INIT_MULTITHREADED);
             std::string err;
             if (!tv::serve(false, quitting, nullptr, nullptr, nullptr, &err)) {
+                tv::log::error("main", "standalone serve() failed: " + err);
                 std::wstring text = tv::i18n::toWide(err);
                 OutputDebugStringW(text.c_str());
                 MessageBoxW(nullptr, text.c_str(), L"TailRemote", MB_ICONERROR);
                 result = 1;
+            } else {
+                tv::log::info("main", "standalone serve() exited cleanly");
             }
             PostMessageW(window,WM_CLOSE,0,0);
             RoUninitialize();

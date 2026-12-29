@@ -337,6 +337,10 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
         directToggleInFlight = false;
         if (!window || !IsWindow(w))
             return 0;
+        if (err && !err->empty()) {
+            tv::log::warn("panel", "directToggleStepDone failed: target=" + std::to_string(a ? 1 : 0) +
+                                       " err=" + utf8(*err));
+        }
         if (desiredDirectEnabled.has_value()) {
             pumpDirectToggleQueue();
         } else {
@@ -345,6 +349,27 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 render();
             }
             refresh();
+        }
+        return 0;
+    }
+    case wgToggleStepDone: {
+        std::unique_ptr<std::wstring> err((std::wstring *)b);
+        wgToggleInFlight = false;
+        if (!window || !IsWindow(w))
+            return 0;
+        if (err && !err->empty()) {
+            tv::log::warn("panel", "wgToggleStepDone failed: target=" + std::to_string(a ? 1 : 0) +
+                                       " err=" + utf8(*err));
+        }
+        if (desiredWgEnabled.has_value()) {
+            pumpWgToggleQueue();
+        } else {
+            if (err && !err->empty()) {
+                model.wgError = *err;
+                render();
+            }
+            refresh();
+            beginDiscovery(true);
         }
         return 0;
     }
@@ -364,6 +389,7 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
         if (!window || !IsWindow(w))
             return 0;
         if (err && !err->empty()) {
+            tv::log::warn("panel", "wgDone error: " + utf8(*err));
             MessageBoxW(window, err->c_str(), L"WireGuard", MB_ICONWARNING);
         }
         refresh();

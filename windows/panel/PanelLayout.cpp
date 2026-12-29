@@ -538,9 +538,10 @@ void render(bool forceLayout) {
     const bool hasDirectErr = !model.directError.empty();
     set(DirectTitle, T(tv::i18n::Key::DirectCardTitle));
     set(DirPortPill, L":" + std::to_wstring(model.directPort));
-    std::wstring sub = hasDirectErr        ? T(tv::i18n::Key::AiDirectFailed)
-                     : model.directEnabled ? T(tv::i18n::Key::DirectSubtitleActive)
-                                           : T(tv::i18n::Key::DirectSubtitleInactive);
+    std::wstring sub = (hasFetched && !model.reachable) ? T(tv::i18n::Key::HintWaitingHost)
+                     : hasDirectErr                     ? T(tv::i18n::Key::AiDirectFailed)
+                     : model.directEnabled              ? T(tv::i18n::Key::DirectSubtitleActive)
+                                                        : T(tv::i18n::Key::DirectSubtitleInactive);
     set(DirectSubtitle, sub);
     set(DirCopyAiBtn, T(dirAiCopied ? tv::i18n::Key::AiCopiedBtn : tv::i18n::Key::AiCopyBtn));
     set(DirCopyBtn, T(directCopied ? tv::i18n::Key::BtnCopied : tv::i18n::Key::BtnCopyLink));
@@ -599,7 +600,9 @@ void render(bool forceLayout) {
     const bool hasWgErr = !model.wgError.empty();
     set(WgTitle, wgText(model.language, L"Built-in WireGuard", L"内置 WireGuard", L"內建 WireGuard"));
     std::wstring wgSub;
-    if (hasWgErr) {
+    if (hasFetched && !model.reachable) {
+        wgSub = T(tv::i18n::Key::HintWaitingHost);
+    } else if (hasWgErr) {
         wgSub = model.wgError;
     } else if (model.wgEnabled) {
         size_t connCount = 0;
@@ -646,9 +649,9 @@ void render(bool forceLayout) {
     enableIfChanged(WgCopyPubKeyBtn, showWgExpanded && !model.wgPublicKey.empty());
     enableIfChanged(WgConfigBtn, showWgExpanded && model.reachable);
 
-    const bool tsActive = !model.url.empty() && model.networkError.empty();
-    const bool dirActive = model.directEnabled && model.directError.empty();
-    const bool wgActive = model.wgEnabled && model.wgListening && model.wgError.empty();
+    const bool tsActive = model.reachable && !model.url.empty() && model.networkError.empty();
+    const bool dirActive = model.reachable && model.directEnabled && model.directError.empty();
+    const bool wgActive = model.reachable && model.wgEnabled && model.wgListening && model.wgError.empty();
     if (!c.initialized || shareTab != c.shareTab || tsActive != c.tsActive)
         invalidateControl(TabTailscale);
     if (!c.initialized || shareTab != c.shareTab || dirActive != c.dirActive)
@@ -760,8 +763,42 @@ void render(bool forceLayout) {
 }
 
 void apply(Snapshot next) {
+    if (hasFetched && !next.reachable) {
+        // Keep last-known toggle state visible when host API is temporarily unreachable
+        // instead of flipping both switches off; indicators and controls still reflect offline.
+        next.directEnabled = model.directEnabled;
+        next.directPort = model.directPort;
+        next.directAddresses = model.directAddresses;
+        next.wgEnabled = model.wgEnabled;
+        next.wgListening = false;
+        next.wgAddress = model.wgAddress;
+        next.wgPublicKey = model.wgPublicKey;
+        next.wgListenPort = model.wgListenPort;
+        next.wgPeers = model.wgPeers;
+    }
     if (directToggleInFlight || desiredDirectEnabled.has_value()) {
         next.directEnabled = desiredDirectEnabled.value_or(model.directEnabled);
+    }
+    if (wgToggleInFlight || desiredWgEnabled.has_value()) {
+        next.wgEnabled = desiredWgEnabled.value_or(model.wgEnabled);
+    }
+    const bool stateChanged = !hasFetched ||
+                              next.reachable != model.reachable ||
+                              next.directEnabled != model.directEnabled ||
+                              next.directError != model.directError ||
+                              next.wgEnabled != model.wgEnabled ||
+                              next.wgListening != model.wgListening ||
+                              next.wgError != model.wgError ||
+                              next.url != model.url;
+    if (stateChanged) {
+        tv::log::info("panel",
+                      std::string("state: reachable=") + (next.reachable ? "1" : "0") +
+                          " tsUrl=" + (next.url.empty() ? "0" : "1") +
+                          " direct=" + (next.directEnabled ? "1" : "0") +
+                          (next.directError.empty() ? std::string() : (" directErr=" + utf8(next.directError))) +
+                          " wg=" + (next.wgEnabled ? "1" : "0") +
+                          " wgListen=" + (next.wgListening ? "1" : "0") +
+                          (next.wgError.empty() ? std::string() : (" wgErr=" + utf8(next.wgError))));
     }
     const bool tsWentOffline = !model.url.empty() && next.url.empty();
     const bool tsCameOnline = model.url.empty() && !next.url.empty();

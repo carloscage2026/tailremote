@@ -37,9 +37,10 @@ static void drawControl(int id) {
         bool selected = (isTs && shareTab == ShareTab::Tailscale) ||
                         (!isTs && !isWg && shareTab == ShareTab::Direct) ||
                         (isWg && shareTab == ShareTab::WireGuard);
-        bool active = isTs ? (!model.url.empty() && model.networkError.empty())
-                    : isWg ? (model.wgEnabled && model.wgListening && model.wgError.empty())
-                           : (model.directEnabled && model.directError.empty());
+        bool active = model.reachable &&
+                      (isTs ? (!model.url.empty() && model.networkError.empty())
+                       : isWg ? (model.wgEnabled && model.wgListening && model.wgError.empty())
+                              : (model.directEnabled && model.directError.empty()));
         if (!selected && hot) {
             fillRoundRect(0.0f, 0.0f, float(bw), float(bh), pxf(6.0f), btnHover, line, 0.0f, 0.0f);
         }
@@ -141,9 +142,9 @@ static void drawControl(int id) {
         float pillW = std::min(float(bw), tw + pxf(34.0f));
         float pillL = 0.0f;
         float pillT = pxf(1.0f), pillH = float(bh) - pxf(2.0f);
-        const bool tsActive = !model.url.empty() && model.networkError.empty();
-        const bool dirActive = model.directEnabled && model.directError.empty();
-        const bool wgActive = model.wgEnabled && model.wgListening && model.wgError.empty();
+        const bool tsActive = model.reachable && !model.url.empty() && model.networkError.empty();
+        const bool dirActive = model.reachable && model.directEnabled && model.directError.empty();
+        const bool wgActive = model.reachable && model.wgEnabled && model.wgListening && model.wgError.empty();
         bool ok = (tsActive || dirActive || wgActive) && model.displays > 0;
         COLORREF dotCol = ok ? good : muted;
         COLORREF pillBg = highContrast ? bg : ok ? goodPill : tint;

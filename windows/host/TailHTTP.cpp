@@ -1,4 +1,5 @@
 #include "TailHTTP.h"
+#include "Log.h"
 #include "WinFs.h"
 #include <ws2tcpip.h>
 #include <algorithm>
@@ -509,6 +510,8 @@ int Server::bind(const char* address, int port) {
     return result;
 }
 void Server::listen_after_bind() {
+    static std::atomic<uint64_t> lastRejectLogMs{0};
+    static std::atomic<uint64_t> lastAcceptErrLogMs{0};
     std::unique_lock lock(mutex);
     while (listener != INVALID_SOCKET) {
         SOCKET listening = listener;
@@ -520,6 +523,16 @@ void Server::listen_after_bind() {
         lock.lock();
         if (s == INVALID_SOCKET) {
             if (listener == INVALID_SOCKET) break;
+            const uint64_t now = GetTickCount64();
+            uint64_t prev = lastAcceptErrLogMs.load(std::memory_order_relaxed);
+            if (prev == 0 || (now - prev) >= 10000ULL) {
+                lastAcceptErrLogMs.store(now, std::memory_order_relaxed);
+                size_t wc = workers.size();
+                lock.unlock();
+                log::warn("http", "accept error=" + std::to_string(acceptErr) + " workers=" + std::to_string(wc));
+                lock.lock();
+                if (listener == INVALID_SOCKET) break;
+            }
             if (acceptErr == WSAECONNRESET || acceptErr == WSAEINTR ||
                 acceptErr == WSAEWOULDBLOCK || acceptErr == WSAEMFILE || acceptErr == WSAENOBUFS) {
                 if (acceptErr == WSAEMFILE || acceptErr == WSAENOBUFS) Sleep(10);
@@ -527,7 +540,22 @@ void Server::listen_after_bind() {
             }
             break;
         }
-        if (listener == INVALID_SOCKET || workers.size() >= 64) { closesocket(s); continue; }
+        if (listener == INVALID_SOCKET || workers.size() >= 64) {
+            const size_t wc = workers.size();
+            const bool isStopping = (listener == INVALID_SOCKET);
+            closesocket(s);
+            if (!isStopping) {
+                const uint64_t now = GetTickCount64();
+                uint64_t prev = lastRejectLogMs.load(std::memory_order_relaxed);
+                if (prev == 0 || (now - prev) >= 5000ULL) {
+                    lastRejectLogMs.store(now, std::memory_order_relaxed);
+                    lock.unlock();
+                    log::error("http", "worker limit reached (" + std::to_string(wc) + "); dropped incoming connection");
+                    lock.lock();
+                }
+            }
+            continue;
+        }
         BOOL nodelay = TRUE;
         (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
         DWORD ms = 30000;
@@ -551,13 +579,25 @@ void Server::listen_after_bind() {
     done.wait(lock, [&]{ return workers.empty(); });
 }
 void Server::stop() {
-    std::lock_guard lock(mutex);
-    stopping_.store(true, std::memory_order_release);
-    if (listener != INVALID_SOCKET) { closesocket(listener); listener = INVALID_SOCKET; }
-    for (auto s : workers) {
-        shutdown(s, SD_BOTH);
-        // Winsock can leave a synchronous recv pending after SD_RECEIVE.
-        CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+    size_t wc = 0;
+    bool hadListener = false;
+    {
+        std::lock_guard lock(mutex);
+        stopping_.store(true, std::memory_order_release);
+        if (listener != INVALID_SOCKET) {
+            hadListener = true;
+            closesocket(listener);
+            listener = INVALID_SOCKET;
+        }
+        wc = workers.size();
+        for (auto s : workers) {
+            shutdown(s, SD_BOTH);
+            // Winsock can leave a synchronous recv pending after SD_RECEIVE.
+            CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+        }
+    }
+    if (hadListener) {
+        log::info("http", "server stopping (active workers=" + std::to_string(wc) + ")");
     }
 }
 } // namespace tv::http

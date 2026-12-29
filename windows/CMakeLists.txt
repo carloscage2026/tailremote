@@ -132,6 +132,7 @@ endif()
 
 add_library(host STATIC
   host/DisplayModes.cpp
+  host/Log.cpp
   host/transfer/DropTargetProbe.cpp
   host/Host.cpp
   host/HostAuth.cpp

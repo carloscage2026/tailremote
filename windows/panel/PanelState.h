@@ -32,6 +32,8 @@ extern std::wstring directQrText;
 extern int directAddrIndex;
 extern bool directToggleInFlight;
 extern std::optional<bool> desiredDirectEnabled;
+extern bool wgToggleInFlight;
+extern std::optional<bool> desiredWgEnabled;
 extern float currentCardH, targetCardH;
 extern float toggleAnim;
 extern float wgToggleAnim;
@@ -121,6 +123,8 @@ void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, con
 void copy();
 void pumpDirectToggleQueue();
 void toggleDirectOptimistic(bool next);
+void pumpWgToggleQueue();
+void toggleWgOptimistic(bool next);
 void sendWireGuardAction(std::string payload);
 void beginDiscovery(bool background = false);
 void showPeers(std::optional<std::vector<Peer>> &result, bool complete = true);

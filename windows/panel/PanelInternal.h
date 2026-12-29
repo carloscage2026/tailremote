@@ -49,7 +49,7 @@ constexpr wchar_t wgClass[] = L"TailRemote.WireGuardDialog";
 constexpr UINT fetched = WM_APP + 1, discovered = WM_APP + 2, serviceDone = WM_APP + 3, directDone = WM_APP + 4,
                updateChecked = WM_APP + 5, updateStageMsg = WM_APP + 6, updateApplied = WM_APP + 7,
                directToggleStepDone = WM_APP + 8, vddStageMsg = WM_APP + 9, vddInstallDone = WM_APP + 10,
-               wgDone = WM_APP + 11,
+               wgDone = WM_APP + 11, wgToggleStepDone = WM_APP + 12,
                triggerManualUpdateCheck = WM_APP + 20,
                triggerSilentUpdateCheck = WM_APP + 21, uiaActivateMsg = WM_APP + 22,
                wakeDone = WM_APP + 23;

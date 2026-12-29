@@ -338,11 +338,82 @@ static int test_simultaneous_initiation(void)
     return 0;
 }
 
+static int test_responder_rekey(void)
+{
+    uint8_t a_priv[32], a_pub[32], b_priv[32], b_pub[32];
+    tailwg_generate_keypair(a_priv, a_pub);
+    tailwg_generate_keypair(b_priv, b_pub);
+
+    uint32_t ip_a, ip_b, ep_ip;
+    tailwg_parse_ipv4("10.77.0.1", &ip_a);
+    tailwg_parse_ipv4("10.77.0.2", &ip_b);
+    tailwg_parse_ipv4("127.0.0.1", &ep_ip);
+
+    fake_bus_t bus;
+    memset(&bus, 0, sizeof(bus));
+
+    fake_node_t na = { "A", { ep_ip, 42001, 1 }, NULL, {0}, 0, 0 };
+    fake_node_t nb = { "B", { ep_ip, 42002, 1 }, NULL, {0}, 0, 0 };
+    node_ctx_t ca = { &bus, &na }, cb = { &bus, &nb };
+
+    tailwg_config_t cfg_a, cfg_b;
+    memset(&cfg_a, 0, sizeof(cfg_a));
+    memset(&cfg_b, 0, sizeof(cfg_b));
+    memcpy(cfg_a.private_key, a_priv, 32);
+    cfg_a.local_ip_be = ip_a; cfg_a.local_prefix_len = 24; cfg_a.mtu = 1380;
+    cfg_a.peer_count = 1;
+    memcpy(cfg_a.peers[0].public_key, b_pub, 32);
+    strcpy(cfg_a.peers[0].endpoint_host, "127.0.0.1"); cfg_a.peers[0].endpoint_port = 42002;
+    tailwg_parse_cidr("10.77.0.2/32", &cfg_a.peers[0].allowed_ips[0]);
+    cfg_a.peers[0].allowed_ip_count = 1;
+
+    memcpy(cfg_b.private_key, b_priv, 32);
+    cfg_b.local_ip_be = ip_b; cfg_b.local_prefix_len = 24; cfg_b.mtu = 1380;
+    cfg_b.peer_count = 1;
+    memcpy(cfg_b.peers[0].public_key, a_pub, 32);
+    strcpy(cfg_b.peers[0].endpoint_host, "127.0.0.1"); cfg_b.peers[0].endpoint_port = 42001;
+    tailwg_parse_cidr("10.77.0.1/32", &cfg_b.peers[0].allowed_ips[0]);
+    cfg_b.peers[0].allowed_ip_count = 1;
+
+    tailwg_engine_callbacks_t cbs_a = { &ca, ctx_send_udp, ctx_recv_ip };
+    tailwg_engine_callbacks_t cbs_b = { &cb, ctx_send_udp, ctx_recv_ip };
+    na.eng = tailwg_engine_create(&cfg_a, &cbs_a);
+    nb.eng = tailwg_engine_create(&cfg_b, &cbs_b);
+    bus.nodes[0] = &na; bus.nodes[1] = &nb; bus.node_count = 2;
+
+    uint8_t ip[256];
+    uint64_t now = 5000;
+    /* A initiates handshake; B is responder. */
+    tailwg_engine_send_ip(na.eng, ip, make_ipv4(ip, ip_a, ip_b, "init"), now);
+    bus_pump(&bus, now + 10);
+    CHECK(nb.recv_ip_count == 1, "initial A->B delivery failed");
+
+    /* Advance past responder rekey threshold (130s) while keeping A silent. */
+    now += 135000;
+    tailwg_engine_send_ip(nb.eng, ip, make_ipv4(ip, ip_b, ip_a, "rekey-trigger"), now);
+    bus_pump(&bus, now + 20);
+    CHECK(na.recv_ip_count == 1, "responder B->A delivery at 135s failed");
+
+    /* Advance past original 180s reject threshold; new keypair must still deliver B->A. */
+    now += 60000;
+    size_t post_len = make_ipv4(ip, ip_b, ip_a, "after-195s");
+    tailwg_engine_send_ip(nb.eng, ip, post_len, now);
+    bus_pump(&bus, now + 20);
+    CHECK(na.recv_ip_count == 2 && na.last_ip_len == post_len &&
+          memcmp(na.last_ip + 20, "after-195s", 10) == 0,
+          "responder B->A must stay alive past 180s after self-rekey");
+
+    tailwg_engine_destroy(na.eng);
+    tailwg_engine_destroy(nb.eng);
+    return 0;
+}
+
 int main(void)
 {
     if (test_conf_roundtrip() != 0) return 1;
     if (test_handshake_and_relay() != 0) return 1;
     if (test_simultaneous_initiation() != 0) return 1;
+    if (test_responder_rekey() != 0) return 1;
     printf("test_tailwg_protocol: ALL PASSED\n");
     return 0;
 }

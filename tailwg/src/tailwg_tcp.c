@@ -581,6 +581,10 @@ static void tcp_handle_input(tailwg_net_t *net, uint32_t src_ip_be, const uint8_
                 net->cbs.on_tcp_accept(net->cbs.user_data, tcp_conn_id(net, c),
                                        c->remote_ip_be, c->remote_port, c->local_port);
             }
+            /* on_tcp_accept may synchronously abort and clear this slot. */
+            if (c->state == TCP_ST_FREE) {
+                return;
+            }
             /* Fall through in case the ACK also carries payload. */
         } else if (flags & TCP_SYN) {
             tcp_emit_conn(net, c, c->snd_una, TCP_SYN | TCP_ACK, NULL, 0, now_ms);

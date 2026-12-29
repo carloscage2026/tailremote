@@ -345,6 +345,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state, T
         reply(res, doc);
     });
     auto sessionRoute = [&, ownerOf, unregisterWgPort](const Req& r, Res& res) {
+        const std::string callerOwner = ownerOf(r);
         std::shared_ptr<Session> session;
         std::vector<std::string> hostIPs;
         std::string networkPath;
@@ -354,7 +355,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state, T
         {
             std::lock_guard lock(mutex);
             auto i = sessions.find(r.segment);
-            if (i == sessions.end() || i->second.owner != ownerOf(r)) return replyError(res, "Session closed", 404);
+            if (i == sessions.end() || i->second.owner != callerOwner) return replyError(res, "Session closed", 404);
             session = i->second.session;
             sessDirect = i->second.direct;
             sessWg = (i->second.mode == TransportMode::WireGuard);

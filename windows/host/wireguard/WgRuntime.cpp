@@ -1,6 +1,7 @@
 #include "WgRuntime.h"
 #include "WgSdpRewrite.h"
 #include "Json.h"
+#include "Log.h"
 #include "SmallContainers.h"
 #include <ws2tcpip.h>
 #include <algorithm>
@@ -388,9 +389,11 @@ struct SyncHttpReq {
 };
 
 struct PendingCmd {
-    enum class Type { EnsureGateway, SyncHttp, Stop };
+    enum class Type { EnsureGateway, SyncHttp, UpdateEndpoint, Stop };
     Type type;
     std::string peerIp;
+    int peerIdx = -1;
+    tailwg_endpoint_t endpoint{};
     std::shared_ptr<SyncHttpReq> http;
     uint16_t* portResult = nullptr;
     bool* doneFlag = nullptr;
@@ -400,7 +403,7 @@ struct PendingCmd {
 
 } // namespace
 
-struct Runtime::Impl {
+struct Runtime::Impl : std::enable_shared_from_this<Runtime::Impl> {
     WgConfig cfg;
     WgRuntimeOptions opts;
     uint32_t localIpBe = 0;
@@ -412,8 +415,49 @@ struct Runtime::Impl {
     tailwg_engine_t* engine = nullptr;
     tailwg_net_t* net = nullptr;
 
+    std::mutex workerMu;
     std::thread worker;
     std::atomic_bool stopping{false};
+    std::atomic_bool dnsInFlight{false};
+    uint64_t lastPollErrLogMs = 0;
+    uint64_t lastHighWaterLogMs = 0;
+    uint64_t lastUdpDropLogMs = 0;
+    uint64_t lastHttpFailLogMs = 0;
+    int lastDiscoveredCount = -1;
+
+    ~Impl() {
+        shutdown();
+        if (net) {
+            tailwg_net_destroy(net);
+            net = nullptr;
+        }
+        if (engine) {
+            tailwg_engine_destroy(engine);
+            engine = nullptr;
+        }
+        if (wakeSock != INVALID_SOCKET) {
+            closesocket(wakeSock);
+            wakeSock = INVALID_SOCKET;
+        }
+        if (udpSock != INVALID_SOCKET) {
+            closesocket(udpSock);
+            udpSock = INVALID_SOCKET;
+        }
+        tailwg_zeroize(cfg.privateKey.data(), cfg.privateKey.size());
+    }
+
+    void shutdown() {
+        stopping.store(true, std::memory_order_release);
+        wake();
+        std::thread toJoin;
+        {
+            std::lock_guard lock(workerMu);
+            if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
+                toJoin = std::move(worker);
+            }
+        }
+        if (toJoin.joinable()) toJoin.join();
+    }
 
     // Thread-safe inbound HTTP client port -> peer identity registry
     mutable std::mutex registryMu;
@@ -540,7 +584,13 @@ struct Runtime::Impl {
             }
         }
         if (!flow) {
-            if (self->inUdpFlows.size() >= 64) return;
+            if (self->inUdpFlows.size() >= 64) {
+                if (self->lastUdpDropLogMs == 0 || (now - self->lastUdpDropLogMs) >= 10000ULL) {
+                    self->lastUdpDropLogMs = now;
+                    log::warn("wg", "inUdpFlows limit (64) reached; dropping inbound UDP packet");
+                }
+                return;
+            }
             uint16_t tmpPort = 0;
             SOCKET ls = createLoopbackUdpSocket(tmpPort);
             if (ls == INVALID_SOCKET) return;
@@ -630,12 +680,20 @@ struct Runtime::Impl {
                         } else if (n == 0) {
                             br.wgClosed = true;
                             break;
+                        } else if (n == -1) {
+                            br.wgClosed = true;
+                            br.wgConnId = -1;
+                            break;
                         } else {
                             break;
                         }
                     }
                 }
-                if (events & (TAILWG_TCP_EVT_CLOSED | TAILWG_TCP_EVT_ERROR)) {
+                if ((events & TAILWG_TCP_EVT_ERROR) ||
+                    ((events & TAILWG_TCP_EVT_CLOSED) && !(events & TAILWG_TCP_EVT_READABLE))) {
+                    br.wgClosed = true;
+                    br.wgConnId = -1;
+                } else if (events & TAILWG_TCP_EVT_CLOSED) {
                     br.wgClosed = true;
                 }
                 return;
@@ -661,12 +719,20 @@ struct Runtime::Impl {
                         } else if (n == 0) {
                             gc.wgClosed = true;
                             break;
+                        } else if (n == -1) {
+                            gc.wgClosed = true;
+                            gc.wgConnId = -1;
+                            break;
                         } else {
                             break;
                         }
                     }
                 }
-                if (events & (TAILWG_TCP_EVT_CLOSED | TAILWG_TCP_EVT_ERROR)) {
+                if ((events & TAILWG_TCP_EVT_ERROR) ||
+                    ((events & TAILWG_TCP_EVT_CLOSED) && !(events & TAILWG_TCP_EVT_READABLE))) {
+                    gc.wgClosed = true;
+                    gc.wgConnId = -1;
+                } else if (events & TAILWG_TCP_EVT_CLOSED) {
                     gc.wgClosed = true;
                 }
                 return;
@@ -699,12 +765,20 @@ struct Runtime::Impl {
                         } else if (n == 0) {
                             req->done = true;
                             break;
+                        } else if (n == -1) {
+                            req->wgConnId = -1;
+                            req->done = true;
+                            break;
                         } else {
                             break;
                         }
                     }
                 }
-                if (events & (TAILWG_TCP_EVT_CLOSED | TAILWG_TCP_EVT_ERROR)) {
+                if ((events & TAILWG_TCP_EVT_ERROR) ||
+                    ((events & TAILWG_TCP_EVT_CLOSED) && !(events & TAILWG_TCP_EVT_READABLE))) {
+                    req->wgConnId = -1;
+                    req->done = true;
+                } else if (events & TAILWG_TCP_EVT_CLOSED) {
                     req->done = true;
                 }
                 return;
@@ -743,18 +817,70 @@ struct Runtime::Impl {
     }
 
     void resolveAllEndpoints() {
+        struct DnsJob {
+            int peerIdx = -1;
+            std::string host;
+            uint16_t port = 0;
+        };
+        std::vector<DnsJob> dnsJobs;
         for (size_t i = 0; i < cfg.peers.size(); ++i) {
             const auto& p = cfg.peers[i];
             if (p.endpoint.empty()) continue;
             char host[128]{};
             uint16_t port = 0;
             if (tailwg_parse_endpoint_literal(p.endpoint.c_str(), host, sizeof(host), &port) != 0) continue;
-            tailwg_endpoint_t ep{};
-            if (resolveIPv4Endpoint(host, port, ep)) {
+            uint32_t lit = 0;
+            if (tailwg_parse_ipv4(host, &lit) == 0) {
+                tailwg_endpoint_t ep{};
+                ep.ip_be = lit;
+                ep.port = port;
+                ep.valid = 1;
                 tailwg_engine_set_peer_endpoint(engine, static_cast<int>(i), &ep);
+            } else {
+                dnsJobs.push_back({static_cast<int>(i), host, port});
             }
         }
         lastDnsResolveMs = nowMs();
+        if (dnsJobs.empty() || stopping.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!dnsInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+        std::weak_ptr<Impl> weakSelf = weak_from_this();
+        std::thread([weakSelf, jobs = std::move(dnsJobs)] {
+            struct ClearFlag {
+                std::weak_ptr<Impl> w;
+                ~ClearFlag() {
+                    if (auto s = w.lock()) s->dnsInFlight.store(false, std::memory_order_release);
+                }
+            } guard{weakSelf};
+            for (const auto& j : jobs) {
+                auto self = weakSelf.lock();
+                if (!self || self->stopping.load(std::memory_order_acquire)) return;
+                const uint64_t t0 = nowMs();
+                tailwg_endpoint_t ep{};
+                const bool ok = resolveIPv4Endpoint(j.host, j.port, ep);
+                const uint64_t elapsed = nowMs() - t0;
+                if (!ok) {
+                    log::warn("wg", "DNS resolve failed for peer[" + std::to_string(j.peerIdx) + "] " +
+                                        j.host + ":" + std::to_string(j.port) + " (" + std::to_string(elapsed) + "ms)");
+                    continue;
+                }
+                if (elapsed >= 500ULL) {
+                    log::warn("wg", "DNS resolve slow for peer[" + std::to_string(j.peerIdx) + "] " +
+                                        j.host + ":" + std::to_string(j.port) + " (" + std::to_string(elapsed) + "ms)");
+                }
+                self = weakSelf.lock();
+                if (!self || self->stopping.load(std::memory_order_acquire)) return;
+                {
+                    std::lock_guard lock(self->cmdMu);
+                    PendingCmd cmd{};
+                    cmd.type = PendingCmd::Type::UpdateEndpoint;
+                    cmd.peerIdx = j.peerIdx;
+                    cmd.endpoint = ep;
+                    self->cmds.push_back(std::move(cmd));
+                }
+                self->wake();
+            }
+        }).detach();
     }
 
     void updateStatusCache() {
@@ -827,8 +953,33 @@ struct Runtime::Impl {
                 } else {
                     activeHttpReqs.push_back(std::move(req));
                 }
+            } else if (c.type == PendingCmd::Type::UpdateEndpoint) {
+                if (engine && c.peerIdx >= 0 && c.endpoint.valid) {
+                    tailwg_engine_set_peer_endpoint(engine, c.peerIdx, &c.endpoint);
+                }
             } else if (c.type == PendingCmd::Type::Stop) {
                 stopping.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    void cancelPendingCommands() {
+        std::vector<PendingCmd> batch;
+        {
+            std::lock_guard lock(cmdMu);
+            batch.swap(cmds);
+        }
+        for (auto& c : batch) {
+            if (c.type == PendingCmd::Type::EnsureGateway && c.doneMu && c.doneFlag && c.portResult && c.doneCv) {
+                std::lock_guard lk(*c.doneMu);
+                *c.portResult = 0;
+                *c.doneFlag = true;
+                c.doneCv->notify_one();
+            } else if (c.type == PendingCmd::Type::SyncHttp && c.http) {
+                std::lock_guard lk(c.http->mu);
+                c.http->ok = false;
+                c.http->done = true;
+                c.http->cv.notify_one();
             }
         }
     }
@@ -865,8 +1016,8 @@ struct Runtime::Impl {
             size_t nGwListen = gwListeners.size();
             for (size_t i = 0; i < nGwListen; ++i) addFd(gwListeners[i].listenSock, POLLIN);
 
-            size_t idxInBr = pfds.size();
             size_t nInBr = inBridges.size();
+            std::vector<size_t> inBrPollIdx(nInBr, SIZE_MAX);
             for (size_t i = 0; i < nInBr; ++i) {
                 const auto& br = inBridges[i];
                 SHORT ev = 0;
@@ -875,17 +1026,23 @@ struct Runtime::Impl {
                     if (!br.localClosed) ev |= POLLIN;
                     if (!br.toLocal.empty()) ev |= POLLOUT;
                 }
-                addFd(br.localSock, ev ? ev : POLLIN);
+                if (ev != 0) {
+                    inBrPollIdx[i] = pfds.size();
+                    addFd(br.localSock, ev);
+                }
             }
 
-            size_t idxGwConn = pfds.size();
             size_t nGwConn = gwConns.size();
+            std::vector<size_t> gwConnPollIdx(nGwConn, SIZE_MAX);
             for (size_t i = 0; i < nGwConn; ++i) {
                 const auto& gc = gwConns[i];
                 SHORT ev = 0;
                 if (!gc.browserClosed) ev |= POLLIN;
                 if (!gc.toBrowser.empty()) ev |= POLLOUT;
-                addFd(gc.browserSock, ev ? ev : POLLIN);
+                if (ev != 0) {
+                    gwConnPollIdx[i] = pfds.size();
+                    addFd(gc.browserSock, ev);
+                }
             }
 
             size_t idxInUdp = pfds.size();
@@ -896,8 +1053,27 @@ struct Runtime::Impl {
             size_t nOutUdp = outUdpRelays.size();
             for (size_t i = 0; i < nOutUdp; ++i) addFd(outUdpRelays[i].localSock, POLLIN);
 
-            WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), 5);
+            int pollRc = WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), 5);
             now = nowMs();
+            if (pollRc == SOCKET_ERROR) {
+                int wsaErr = WSAGetLastError();
+                if (lastPollErrLogMs == 0 || (now - lastPollErrLogMs) >= 10000ULL) {
+                    lastPollErrLogMs = now;
+                    log::warn("wg", "WSAPoll failed: err=" + std::to_string(wsaErr) +
+                                        " fds=" + std::to_string(pfds.size()));
+                }
+                Sleep(5);
+                continue;
+            }
+            if ((nInBr >= 32 || nGwConn >= 32 || activeHttpReqs.size() >= 16) &&
+                (lastHighWaterLogMs == 0 || (now - lastHighWaterLogMs) >= 10000ULL)) {
+                lastHighWaterLogMs = now;
+                log::warn("wg", "high connection counts: inBridges=" + std::to_string(nInBr) +
+                                    " gwConns=" + std::to_string(nGwConn) +
+                                    " activeHttp=" + std::to_string(activeHttpReqs.size()) +
+                                    " inUdp=" + std::to_string(nInUdp) +
+                                    " outUdp=" + std::to_string(nOutUdp));
+            }
 
             // Drain wake socket
             if (pfds[idxWake].revents & POLLIN) {
@@ -943,7 +1119,7 @@ struct Runtime::Impl {
             // Pump inbound HTTP bridges
             for (size_t i = 0; i < inBridges.size(); ++i) {
                 auto& br = inBridges[i];
-                SHORT rev = (i < nInBr) ? pfds[idxInBr + i].revents : 0;
+                SHORT rev = (i < nInBr && inBrPollIdx[i] != SIZE_MAX) ? pfds[inBrPollIdx[i]].revents : 0;
                 if (!br.localConnected && (rev & (POLLOUT | POLLERR | POLLHUP))) {
                     int err = 0;
                     int elen = sizeof(err);
@@ -985,7 +1161,7 @@ struct Runtime::Impl {
                     br.wgConnId = -1;
                 }
                 if (br.wgClosed && br.toLocal.empty()) {
-                    shutdown(br.localSock, SD_SEND);
+                    ::shutdown(br.localSock, SD_SEND);
                     br.localClosed = true;
                 }
             }
@@ -1006,7 +1182,7 @@ struct Runtime::Impl {
             // Pump outbound browser gateway connections
             for (size_t i = 0; i < gwConns.size(); ++i) {
                 auto& gc = gwConns[i];
-                SHORT rev = (i < nGwConn) ? pfds[idxGwConn + i].revents : 0;
+                SHORT rev = (i < nGwConn && gwConnPollIdx[i] != SIZE_MAX) ? pfds[gwConnPollIdx[i]].revents : 0;
                 if ((rev & (POLLIN | POLLHUP)) && !gc.browserClosed) {
                     char buf[16384];
                     for (;;) {
@@ -1129,6 +1305,9 @@ struct Runtime::Impl {
                             (it->wgClosed && !it->rewriteSdp && it->toBrowser.empty()) ||
                             (it->browserClosed && it->toBrowser.empty() && it->wgConnId < 0);
                 if (done) {
+                    if (timeout) {
+                        log::warn("wg", "gateway connection timed out after 120s for peer " + it->peerIp);
+                    }
                     if (it->wgConnId >= 0) tailwg_net_tcp_close(net, it->wgConnId, now);
                     if (it->browserSock != INVALID_SOCKET) closesocket(it->browserSock);
                     it = gwConns.erase(it);
@@ -1248,18 +1427,27 @@ struct Runtime::Impl {
             req->cv.notify_one();
         }
         activeHttpReqs.clear();
+        cancelPendingCommands();
     }
 };
 
 Runtime::Runtime() = default;
 Runtime::~Runtime() { stop(); }
 
+std::shared_ptr<Runtime::Impl> Runtime::acquireImpl() const {
+    std::lock_guard lock(implMu_);
+    return impl_;
+}
+
 bool Runtime::start(const WgConfig& cfg, const WgRuntimeOptions& opts, std::string* err) {
     stop();
     tailwg_config_t rawCfg{};
-    if (!toTailwgConfig(cfg, rawCfg, err)) return false;
+    if (!toTailwgConfig(cfg, rawCfg, err)) {
+        log::error("wg", std::string("config validation failed: ") + (err && !err->empty() ? *err : "invalid"));
+        return false;
+    }
 
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::make_shared<Impl>();
     impl->cfg = cfg;
     impl->opts = opts;
     impl->localIpBe = rawCfg.local_ip_be;
@@ -1268,6 +1456,7 @@ bool Runtime::start(const WgConfig& cfg, const WgRuntimeOptions& opts, std::stri
     if (udp == INVALID_SOCKET) {
         tailwg_zeroize(&rawCfg, sizeof(rawCfg));
         if (err) *err = "Could not create WireGuard UDP socket";
+        log::error("wg", "socket(UDP) failed: wsa=" + std::to_string(WSAGetLastError()));
         return false;
     }
     int bufSize = 2 * 1024 * 1024;
@@ -1279,21 +1468,23 @@ bool Runtime::start(const WgConfig& cfg, const WgRuntimeOptions& opts, std::stri
     bindAddr.sin_port = htons(cfg.listenPort);
     if (bind(udp, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0 ||
         !setNonBlocking(udp)) {
+        int wsaErr = WSAGetLastError();
         closesocket(udp);
         tailwg_zeroize(&rawCfg, sizeof(rawCfg));
         if (err) *err = "Could not bind WireGuard UDP port " + std::to_string(cfg.listenPort);
+        log::error("wg", "bind UDP port " + std::to_string(cfg.listenPort) + " failed: wsa=" + std::to_string(wsaErr));
         return false;
     }
     int alen = sizeof(bindAddr);
     getsockname(udp, reinterpret_cast<sockaddr*>(&bindAddr), &alen);
-    boundUdpPort_.store(ntohs(bindAddr.sin_port), std::memory_order_release);
+    const uint16_t actualPort = ntohs(bindAddr.sin_port);
     impl->udpSock = udp;
 
     impl->wakeSock = createLoopbackUdpSocket(impl->wakePort);
     if (impl->wakeSock == INVALID_SOCKET) {
-        closesocket(udp);
         tailwg_zeroize(&rawCfg, sizeof(rawCfg));
         if (err) *err = "Could not create WireGuard wake socket";
+        log::error("wg", "createLoopbackUdpSocket(wake) failed");
         return false;
     }
 
@@ -1304,9 +1495,8 @@ bool Runtime::start(const WgConfig& cfg, const WgRuntimeOptions& opts, std::stri
     impl->engine = tailwg_engine_create(&rawCfg, &engCbs);
     tailwg_zeroize(&rawCfg, sizeof(rawCfg));
     if (!impl->engine) {
-        closesocket(impl->wakeSock);
-        closesocket(udp);
         if (err) *err = "Failed to initialize WireGuard engine";
+        log::error("wg", "tailwg_engine_create failed");
         return false;
     }
 
@@ -1318,77 +1508,80 @@ bool Runtime::start(const WgConfig& cfg, const WgRuntimeOptions& opts, std::stri
     netCbs.on_tcp_event = &Impl::onNetTcpEvent;
     impl->net = tailwg_net_create(impl->localIpBe, cfg.mtu, &netCbs);
     if (!impl->net) {
-        tailwg_engine_destroy(impl->engine);
-        closesocket(impl->wakeSock);
-        closesocket(udp);
         if (err) *err = "Failed to initialize WireGuard userspace TCP/IP stack";
+        log::error("wg", "tailwg_net_create failed");
         return false;
     }
     if (opts.localHttpTargetPort > 0) {
         tailwg_net_tcp_listen(impl->net, cfg.httpPort);
     }
 
-    impl_ = std::move(impl);
-    running_.store(true, std::memory_order_release);
-    impl_->worker = std::thread([this] { impl_->run(); });
+    {
+        std::lock_guard wlock(impl->workerMu);
+        impl->worker = std::thread([impl] { impl->run(); });
+    }
+    {
+        std::lock_guard lock(implMu_);
+        impl_ = impl;
+        boundUdpPort_.store(actualPort, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
+    }
+    log::info("wg", "started: localIp=" + cfg.localIp() +
+                        " udpPort=" + std::to_string(actualPort) +
+                        " httpPort=" + std::to_string(cfg.httpPort) +
+                        " localHttpTarget=" + std::to_string(opts.localHttpTargetPort) +
+                        " mtu=" + std::to_string(cfg.mtu) +
+                        " peers=" + std::to_string(cfg.peers.size()) +
+                        " loopbackOnly=" + (opts.loopbackOnly ? "1" : "0"));
     return true;
 }
 
 void Runtime::stop() {
-    if (!impl_) return;
-    impl_->stopping.store(true, std::memory_order_release);
-    impl_->wake();
-    if (impl_->worker.joinable()) impl_->worker.join();
-    if (impl_->net) {
-        tailwg_net_destroy(impl_->net);
-        impl_->net = nullptr;
+    std::shared_ptr<Impl> impl;
+    {
+        std::lock_guard lock(implMu_);
+        impl = std::move(impl_);
+        running_.store(false, std::memory_order_release);
+        boundUdpPort_.store(0, std::memory_order_release);
     }
-    if (impl_->engine) {
-        tailwg_engine_destroy(impl_->engine);
-        impl_->engine = nullptr;
-    }
-    if (impl_->wakeSock != INVALID_SOCKET) {
-        closesocket(impl_->wakeSock);
-        impl_->wakeSock = INVALID_SOCKET;
-    }
-    if (impl_->udpSock != INVALID_SOCKET) {
-        closesocket(impl_->udpSock);
-        impl_->udpSock = INVALID_SOCKET;
-    }
-    tailwg_zeroize(impl_->cfg.privateKey.data(), impl_->cfg.privateKey.size());
-    impl_.reset();
-    running_.store(false, std::memory_order_release);
-    boundUdpPort_.store(0, std::memory_order_release);
+    if (!impl) return;
+    const uint64_t t0 = nowMs();
+    impl->shutdown();
+    log::info("wg", "stopped in " + std::to_string(nowMs() - t0) + "ms");
 }
 
 std::optional<WgInboundPeer> Runtime::lookupInboundPeer(int clientLoopbackPort) const {
-    if (!impl_) return std::nullopt;
-    std::lock_guard lock(impl_->registryMu);
-    auto it = impl_->inboundRegistry.find(clientLoopbackPort);
-    if (it == impl_->inboundRegistry.end()) return std::nullopt;
+    auto impl = acquireImpl();
+    if (!impl) return std::nullopt;
+    std::lock_guard lock(impl->registryMu);
+    auto it = impl->inboundRegistry.find(clientLoopbackPort);
+    if (it == impl->inboundRegistry.end()) return std::nullopt;
     return it->second;
 }
 
 void Runtime::registerSessionUdpPort(uint16_t rtcLocalPort) {
-    if (!impl_ || rtcLocalPort == 0) return;
-    std::lock_guard lock(impl_->udpPortsMu);
-    if (std::find(impl_->registeredUdpPorts.begin(), impl_->registeredUdpPorts.end(), rtcLocalPort) ==
-        impl_->registeredUdpPorts.end()) {
-        impl_->registeredUdpPorts.push_back(rtcLocalPort);
+    auto impl = acquireImpl();
+    if (!impl || rtcLocalPort == 0) return;
+    std::lock_guard lock(impl->udpPortsMu);
+    if (std::find(impl->registeredUdpPorts.begin(), impl->registeredUdpPorts.end(), rtcLocalPort) ==
+        impl->registeredUdpPorts.end()) {
+        impl->registeredUdpPorts.push_back(rtcLocalPort);
     }
 }
 
 void Runtime::unregisterSessionUdpPort(uint16_t rtcLocalPort) {
-    if (!impl_ || rtcLocalPort == 0) return;
-    std::lock_guard lock(impl_->udpPortsMu);
-    std::erase(impl_->registeredUdpPorts, rtcLocalPort);
+    auto impl = acquireImpl();
+    if (!impl || rtcLocalPort == 0) return;
+    std::lock_guard lock(impl->udpPortsMu);
+    std::erase(impl->registeredUdpPorts, rtcLocalPort);
 }
 
 uint16_t Runtime::ensureGatewayPort(const std::string& peerIp) {
-    if (!impl_ || !running_.load(std::memory_order_acquire)) return 0;
+    auto impl = acquireImpl();
+    if (!impl || impl->stopping.load(std::memory_order_acquire)) return 0;
     {
-        std::lock_guard lock(impl_->gwMapMu);
-        if (auto it = impl_->gwPortMap.find(peerIp); it != impl_->gwPortMap.end()) {
+        std::lock_guard lock(impl->gwMapMu);
+        if (auto it = impl->gwPortMap.find(peerIp); it != impl->gwPortMap.end()) {
             return it->second;
         }
     }
@@ -1397,7 +1590,8 @@ uint16_t Runtime::ensureGatewayPort(const std::string& peerIp) {
     std::mutex mu;
     std::condition_variable cv;
     {
-        std::lock_guard lock(impl_->cmdMu);
+        std::lock_guard lock(impl->cmdMu);
+        if (impl->stopping.load(std::memory_order_acquire)) return 0;
         PendingCmd cmd{};
         cmd.type = PendingCmd::Type::EnsureGateway;
         cmd.peerIp = peerIp;
@@ -1405,9 +1599,9 @@ uint16_t Runtime::ensureGatewayPort(const std::string& peerIp) {
         cmd.doneFlag = &done;
         cmd.doneMu = &mu;
         cmd.doneCv = &cv;
-        impl_->cmds.push_back(std::move(cmd));
+        impl->cmds.push_back(std::move(cmd));
     }
-    impl_->wake();
+    impl->wake();
     std::unique_lock lk(mu);
     cv.wait_for(lk, std::chrono::seconds(2), [&] { return done; });
     return result;
@@ -1421,7 +1615,8 @@ bool Runtime::httpGet(const std::string& peerIp,
                       std::string& bodyOut) {
     statusOut = 0;
     bodyOut.clear();
-    if (!impl_ || !running_.load(std::memory_order_acquire)) return false;
+    auto impl = acquireImpl();
+    if (!impl || impl->stopping.load(std::memory_order_acquire)) return false;
     uint32_t ipBe = strToIp(peerIp);
     if (ipBe == 0 || port == 0) return false;
 
@@ -1433,40 +1628,51 @@ bool Runtime::httpGet(const std::string& peerIp,
     req->deadlineMs = nowMs() + static_cast<uint64_t>(std::max(100, timeoutMs));
 
     {
-        std::lock_guard lock(impl_->cmdMu);
+        std::lock_guard lock(impl->cmdMu);
+        if (impl->stopping.load(std::memory_order_acquire)) return false;
         PendingCmd cmd{};
         cmd.type = PendingCmd::Type::SyncHttp;
         cmd.http = req;
-        impl_->cmds.push_back(std::move(cmd));
+        impl->cmds.push_back(std::move(cmd));
     }
-    impl_->wake();
+    impl->wake();
     std::unique_lock lk(req->mu);
     req->cv.wait_for(lk, std::chrono::milliseconds(std::max(150, timeoutMs + 200)), [&] { return req->done; });
-    if (!req->ok) return false;
+    if (!req->ok) {
+        const uint64_t now = nowMs();
+        if (impl->lastHttpFailLogMs == 0 || (now - impl->lastHttpFailLogMs) >= 10000ULL) {
+            impl->lastHttpFailLogMs = now;
+            log::warn("wg", "httpGet failed: " + peerIp + ":" + std::to_string(port) + path +
+                                (req->done ? " (closed/timeout)" : " (cv wait timeout)"));
+        }
+        return false;
+    }
     statusOut = req->status;
     bodyOut = std::move(req->body);
     return true;
 }
 
 std::vector<TailnetPeer> Runtime::discoverPeers(bool forceRefresh) {
-    if (!impl_ || !running_.load(std::memory_order_acquire)) return {};
+    auto impl = acquireImpl();
+    if (!impl || impl->stopping.load(std::memory_order_acquire)) return {};
     {
-        std::lock_guard lock(impl_->discoverMu);
-        auto age = std::chrono::steady_clock::now() - impl_->lastDiscover;
-        if (!forceRefresh && impl_->lastDiscover != std::chrono::steady_clock::time_point{} &&
+        std::lock_guard lock(impl->discoverMu);
+        auto age = std::chrono::steady_clock::now() - impl->lastDiscover;
+        if (!forceRefresh && impl->lastDiscover != std::chrono::steady_clock::time_point{} &&
             age < std::chrono::seconds(5)) {
-            return impl_->cachedPeers;
+            return impl->cachedPeers;
         }
     }
 
-    const std::string selfIp = impl_->cfg.localIp();
+    const uint64_t t0 = nowMs();
+    const std::string selfIp = impl->cfg.localIp();
     std::vector<std::string> candidateIps;
     std::vector<std::string> hubIps;
     auto pushUnique = [](std::vector<std::string>& v, const std::string& ip) {
         if (!ip.empty() && std::find(v.begin(), v.end(), ip) == v.end()) v.push_back(ip);
     };
 
-    for (const auto& p : impl_->cfg.peers) {
+    for (const auto& p : impl->cfg.peers) {
         auto targets = extractPeerTargetIps(p);
         for (const auto& ip : targets) {
             if (ip != selfIp) pushUnique(candidateIps, ip);
@@ -1499,9 +1705,10 @@ std::vector<TailnetPeer> Runtime::discoverPeers(bool forceRefresh) {
 
     // Query hub peers for mesh-peers list (for hub-and-spoke auto-discovery)
     for (const auto& hubIp : hubIps) {
+        if (impl->stopping.load(std::memory_order_acquire)) return {};
         int status = 0;
         std::string body;
-        if (httpGet(hubIp, impl_->cfg.httpPort, "/api/wg/mesh-peers", 1500, status, body) && status == 200) {
+        if (httpGet(hubIp, impl->cfg.httpPort, "/api/wg/mesh-peers", 1500, status, body) && status == 200) {
             auto doc = JsonDoc::parse(body);
             doc["peers"].forEachArray([&](JsonVal item) {
                 std::string ip = item.isString() ? item.str() : item.str("ip");
@@ -1514,10 +1721,11 @@ std::vector<TailnetPeer> Runtime::discoverPeers(bool forceRefresh) {
 
     std::vector<TailnetPeer> found;
     for (const auto& ip : candidateIps) {
+        if (impl->stopping.load(std::memory_order_acquire)) return {};
         auto started = std::chrono::steady_clock::now();
         int status = 0;
         std::string body;
-        if (!httpGet(ip, impl_->cfg.httpPort, "/api/device", 1800, status, body) || status != 200) {
+        if (!httpGet(ip, impl->cfg.httpPort, "/api/device", 1800, status, body) || status != 200) {
             continue;
         }
         auto doc = JsonDoc::parse(body);
@@ -1545,18 +1753,31 @@ std::vector<TailnetPeer> Runtime::discoverPeers(bool forceRefresh) {
         found.push_back(std::move(peer));
     }
 
+    const uint64_t elapsed = nowMs() - t0;
+    const int foundCount = static_cast<int>(found.size());
+    bool logDiscovery = (elapsed >= 1000ULL);
     {
-        std::lock_guard lock(impl_->discoverMu);
-        impl_->cachedPeers = found;
-        impl_->lastDiscover = std::chrono::steady_clock::now();
+        std::lock_guard lock(impl->discoverMu);
+        if (impl->lastDiscoveredCount != foundCount) {
+            impl->lastDiscoveredCount = foundCount;
+            logDiscovery = true;
+        }
+        impl->cachedPeers = found;
+        impl->lastDiscover = std::chrono::steady_clock::now();
+    }
+    if (logDiscovery) {
+        log::info("wg", "discoverPeers: found=" + std::to_string(foundCount) +
+                            "/" + std::to_string(candidateIps.size()) +
+                            " elapsed=" + std::to_string(elapsed) + "ms");
     }
     return found;
 }
 
 WgStatusSnapshot Runtime::statusSnapshot() const {
-    if (!impl_) return {};
-    std::lock_guard lock(impl_->statusMu);
-    return impl_->statusCache;
+    auto impl = acquireImpl();
+    if (!impl) return {};
+    std::lock_guard lock(impl->statusMu);
+    return impl->statusCache;
 }
 
 } // namespace tv::wg
