@@ -84,7 +84,7 @@ jobs:
           echo "base=${BASE} tag=${TAG} publish=${PUBLISH} sha=${SHA}"
 
   build-macos-intel:
-    name: Build macOS x86_64 (unsigned)
+    name: Build macOS x86_64 (fork-signed)
     needs: meta
     runs-on: macos-15
     timeout-minutes: 45
@@ -106,6 +106,33 @@ jobs:
           swiftc --version
           VER=$(xcodebuild -version | tr '\n' '-' | tr -cs 'A-Za-z0-9._-' '_')
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      # Stable self-signed identity from repo secrets. This makes the
+      # designated requirement certificate-based instead of cdhash-based,
+      # so TCC permissions (Screen Recording / Accessibility) persist
+      # across fork releases. Never fall back to ad-hoc signing.
+      - name: Import fork signing certificate
+        env:
+          FORK_MACOS_SIGN_P12: ${{ secrets.FORK_MACOS_SIGN_P12 }}
+          FORK_MACOS_SIGN_PASSWORD: ${{ secrets.FORK_MACOS_SIGN_PASSWORD }}
+          FORK_MACOS_SIGN_IDENTITY: ${{ secrets.FORK_MACOS_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "$FORK_MACOS_SIGN_P12" || -z "$FORK_MACOS_SIGN_PASSWORD" || -z "$FORK_MACOS_SIGN_IDENTITY" ]]; then
+            echo "::error::Missing fork signing secrets (FORK_MACOS_SIGN_P12 / FORK_MACOS_SIGN_PASSWORD / FORK_MACOS_SIGN_IDENTITY)."
+            exit 1
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/fork-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/fork-signer.p12"
+          KEYCHAIN_PASSWORD="tailremote-fork-ci-temp"
+          printf '%s' "$FORK_MACOS_SIGN_P12" | base64 --decode -o "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$FORK_MACOS_SIGN_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+          echo "SIGN_IDENTITY=$FORK_MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
 
       - name: Set macOS bundle version
         run: |
@@ -139,10 +166,12 @@ jobs:
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
           echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
 
-      - name: Build Mbed TLS and Intel macOS app (ad-hoc signed)
-        env:
-          SIGN_IDENTITY: '-'
+      - name: Build Mbed TLS and Intel macOS app (fork-signed)
         run: |
+          if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+            echo "::error::SIGN_IDENTITY is not set; refusing to build with ad-hoc signing."
+            exit 1
+          fi
           export ARCH=x86_64
           ./tailrtc/scripts/build_mbedtls_min.sh
           ./macos/build.sh --release
@@ -161,6 +190,17 @@ jobs:
             exit 1
           fi
           codesign --verify --deep --strict macos/.build/TailRemote.app
+          codesign -dvvv macos/.build/TailRemote.app 2>&1 | grep -E "Authority=|TeamIdentifier=|Signature=" || true
+          REQ="$(codesign -d -r- macos/.build/TailRemote.app 2>&1)"
+          echo "Designated requirement: $REQ"
+          case "$REQ" in
+            *"certificate leaf"*) ;;
+            *) echo "::error::Designated requirement lacks certificate leaf (stable signing): $REQ"; exit 1 ;;
+          esac
+          if printf '%s' "$REQ" | grep -q 'cdhash'; then
+            echo "::error::Designated requirement is cdhash-based; TCC permissions will not persist: $REQ"
+            exit 1
+          fi
 
       - name: Install Rosetta (for smoke test)
         continue-on-error: true
@@ -183,9 +223,13 @@ jobs:
             cat "$LOG" || true
           fi
 
-      - name: Package unsigned Intel dmg and zip
+      - name: Package fork-signed Intel dmg and zip
         run: |
           set -euo pipefail
+          if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+            echo "::error::SIGN_IDENTITY is not set; refusing to package with ad-hoc signing."
+            exit 1
+          fi
           V="${{ needs.meta.outputs.base_version }}"
           APP="macos/.build/TailRemote.app"
           DIST="macos/dist"
@@ -197,7 +241,7 @@ jobs:
           DMG="$DIST/TailRemote-${V}-x86_64.dmg"
           hdiutil create -volname "TailRemote" -srcfolder "$STAGING" -fs HFS+ -fsargs "-c c=64,a=16,e=16" -layout NONE -ov -format ULMO "$DMG" >/dev/null
           rm -rf "$STAGING"
-          codesign --force --sign - "$DMG"
+          codesign --force --sign "$SIGN_IDENTITY" "$DMG"
           codesign --verify --strict "$DMG"
           hdiutil verify "$DMG" >/dev/null
           ZIP="$DIST/TailRemote-${V}-x86_64.zip"
@@ -250,7 +294,8 @@ jobs:
             echo "  commit ${UPSTREAM_SHA}"
             echo "  fork tag ${TAG}"
             echo
-            echo "**Unsigned / ad-hoc signed, not notarized.** On first launch, right-click the app and choose Open (or run \`xattr -dr com.apple.quarantine /Applications/TailRemote.app\`)."
+            echo "**Signed with this fork's stable self-signed identity \`TailRemote Fork Signer\` (SHA-1 C0:12:6B:1D:91:9A:E1:46:83:0F:F6:C4:CF:56:EE:32:1D:EB:6D:02), not notarized.** Because the signing identity is stable across fork releases, Screen Recording / Accessibility permissions should persist across upgrades. The first fork-signed build still needs a one-time permission grant."
+            echo "On first launch, right-click the app and choose Open (or run \`xattr -dr com.apple.quarantine /Applications/TailRemote.app\`)."
             echo
             echo "No Windows build is produced by this fork."
           } > release-notes.txt
