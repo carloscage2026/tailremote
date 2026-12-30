@@ -1,5 +1,7 @@
 #include "DirectNetwork.h"
 #include "mdns/DirectMdns.h"
+#include "mdns/DirectMdnsBrowser.h"
+#include "updater/Updater.h"
 #include "SettingsStore.h"
 #include "WinFs.h"
 #include <winsock2.h>
@@ -403,6 +405,185 @@ int main() {
         CHECK(explicitTrueWithTS.enabled);
         CHECK(explicitTrueWithTS.port == 8444);
         CHECK(explicitTrueWithTS.token == "B4M7N9");
+    }
+
+    // 5. LAN mDNS browser query builder, response parser, and Option-A peer merge
+    {
+        auto query = buildDirectMdnsPtrQuery();
+        CHECK(query.size() > 16);
+        CHECK(query[2] == 0x00 && query[3] == 0x00); // query
+        CHECK(query[4] == 0x00 && query[5] == 0x01); // QDCOUNT=1
+        CHECK(query[query.size() - 4] == 0x00 && query[query.size() - 3] == 0x0C); // PTR
+        CHECK(query[query.size() - 2] == 0x00 && query[query.size() - 1] == 0x01); // IN
+
+        auto appendU16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v >> 8));
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        auto appendU32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        auto appendName = [](std::vector<uint8_t>& b, const std::string& dotted) {
+            size_t pos = 0;
+            while (pos < dotted.size()) {
+                size_t dot = dotted.find('.', pos);
+                size_t end = (dot == std::string::npos) ? dotted.size() : dot;
+                b.push_back(static_cast<uint8_t>(end - pos));
+                b.insert(b.end(), dotted.begin() + pos, dotted.begin() + end);
+                if (dot == std::string::npos) break;
+                pos = dot + 1;
+            }
+            b.push_back(0);
+        };
+        auto buildSamplePacket = [&](uint32_t ttl, const std::vector<std::string>& txts,
+                                     const std::string& instName, uint16_t srvPort,
+                                     const std::string& srvHost, const uint8_t ip4[4]) {
+            std::vector<uint8_t> pkt;
+            appendU16(pkt, 0);
+            appendU16(pkt, 0x8400); // authoritative response
+            appendU16(pkt, 0);      // qd
+            appendU16(pkt, 4);      // an: PTR + SRV + TXT + A
+            appendU16(pkt, 0);      // ns
+            appendU16(pkt, 0);      // ar
+
+            // PTR
+            appendName(pkt, "_tailremote._tcp.local");
+            appendU16(pkt, 12); appendU16(pkt, 1); appendU32(pkt, ttl);
+            std::vector<uint8_t> rdata;
+            appendName(rdata, instName);
+            appendU16(pkt, static_cast<uint16_t>(rdata.size()));
+            pkt.insert(pkt.end(), rdata.begin(), rdata.end());
+
+            // SRV
+            appendName(pkt, instName);
+            appendU16(pkt, 33); appendU16(pkt, 0x8001); appendU32(pkt, ttl);
+            rdata.clear();
+            appendU16(rdata, 0); appendU16(rdata, 0); appendU16(rdata, srvPort);
+            appendName(rdata, srvHost);
+            appendU16(pkt, static_cast<uint16_t>(rdata.size()));
+            pkt.insert(pkt.end(), rdata.begin(), rdata.end());
+
+            // TXT
+            appendName(pkt, instName);
+            appendU16(pkt, 16); appendU16(pkt, 0x8001); appendU32(pkt, ttl);
+            rdata.clear();
+            for (const auto& kv : txts) {
+                rdata.push_back(static_cast<uint8_t>(kv.size()));
+                rdata.insert(rdata.end(), kv.begin(), kv.end());
+            }
+            appendU16(pkt, static_cast<uint16_t>(rdata.size()));
+            pkt.insert(pkt.end(), rdata.begin(), rdata.end());
+
+            // A
+            appendName(pkt, srvHost);
+            appendU16(pkt, 1); appendU16(pkt, 0x8001); appendU32(pkt, ttl);
+            appendU16(pkt, 4);
+            pkt.insert(pkt.end(), ip4, ip4 + 4);
+            return pkt;
+        };
+
+        const uint8_t ipBytes[4] = {192, 168, 1, 88};
+        auto pkt = buildSamplePacket(
+            120,
+            {"name=Desk PC", "os=Windows", "id=dev-remote-1", "host=192.168.1.88", "port=7444", "scheme=http"},
+            "Desk-PC._tailremote._tcp.local", 7444, "desk-pc.local", ipBytes);
+        auto parsed = parseDirectMdnsResponse(pkt.data(), pkt.size());
+        CHECK(parsed.size() == 1);
+        CHECK(parsed[0].displayName == "Desk PC");
+        CHECK(parsed[0].os == "Windows");
+        CHECK(parsed[0].deviceId == "dev-remote-1");
+        CHECK(parsed[0].host == "192.168.1.88");
+        CHECK(parsed[0].port == 7444);
+        CHECK(parsed[0].scheme == "http");
+        CHECK(parsed[0].ttl == 120);
+
+        // Tailscale-only packet (url= present, no host/port/scheme TXT) should not advertise LAN direct port
+        auto tsOnlyPkt = buildSamplePacket(
+            120,
+            {"name=TS Box", "os=macOS", "id=dev-ts-only", "url=https://ts-box.tail.ts.net:7443"},
+            "TS-Box._tailremote._tcp.local", 7443, "ts-box.local", ipBytes);
+        auto tsOnlyParsed = parseDirectMdnsResponse(tsOnlyPkt.data(), tsOnlyPkt.size());
+        CHECK(tsOnlyParsed.size() == 1);
+        CHECK(tsOnlyParsed[0].port == 0);
+
+        // Goodbye TTL=0 packet preserves ttl=0 for eviction
+        auto byePkt = buildSamplePacket(
+            0, {"name=Desk PC", "id=dev-remote-1", "host=192.168.1.88", "port=7444", "scheme=http"},
+            "Desk-PC._tailremote._tcp.local", 7444, "desk-pc.local", ipBytes);
+        auto byeParsed = parseDirectMdnsResponse(byePkt.data(), byePkt.size());
+        CHECK(byeParsed.size() == 1 && byeParsed[0].ttl == 0);
+
+        // Truncated packet returns empty cleanly
+        CHECK(parseDirectMdnsResponse(pkt.data(), 10).empty());
+        CHECK(parseDirectMdnsResponse(pkt.data(), 24).empty());
+
+        // Self-filtering and Option-A dedup merge
+        DiscoveredLanPeer selfCand = parsed[0];
+        selfCand.deviceId = "self-dev";
+        DiscoveredLanPeer selfIpCand;
+        selfIpCand.host = "192.168.1.10";
+        selfIpCand.port = 7444;
+        selfIpCand.scheme = "http";
+        DiscoveredLanPeer onlineDup = parsed[0];
+        onlineDup.deviceId = "dev-online-ts";
+        DiscoveredLanPeer offlineDup = parsed[0];
+        offlineDup.deviceId = "dev-offline-ts";
+        offlineDup.displayName = "Recovered Via LAN";
+        offlineDup.host = "192.168.1.99";
+        offlineDup.latencyMs = 4;
+        DiscoveredLanPeer lanOnly = parsed[0];
+        lanOnly.deviceId = "dev-lan-only";
+        lanOnly.displayName = "Pure LAN Box";
+        lanOnly.host = "192.168.1.77";
+        lanOnly.latencyMs = 2;
+
+        TailnetPeer tsOnline;
+        tsOnline.id = "ts-1";
+        tsOnline.deviceId = "DEV-ONLINE-TS";
+        tsOnline.name = "Online TS Box";
+        tsOnline.available = true;
+        tsOnline.networkPath = "direct";
+
+        TailnetPeer tsOffline;
+        tsOffline.id = "ts-2";
+        tsOffline.deviceId = "dev-offline-ts";
+        tsOffline.name = "Offline TS Box";
+        tsOffline.available = false;
+
+        auto merged = mergeLanPeers(
+            {tsOnline, tsOffline},
+            {selfCand, selfIpCand, onlineDup, offlineDup, lanOnly, lanOnly},
+            "self-dev", {"192.168.1.10"}, 7444);
+        CHECK(merged.size() == 3);
+        bool sawOnlineTs = false, sawRecoveredLan = false, sawPureLan = false;
+        for (const auto& p : merged) {
+            if (p.id == "ts-1") {
+                sawOnlineTs = true;
+                CHECK(p.networkPath == "direct");
+            } else if (p.id == "lan:dev-offline-ts") {
+                sawRecoveredLan = true;
+                CHECK(p.available && p.networkPath == "lan" && p.url == "http://192.168.1.99:7444");
+                CHECK(p.latencyMs && *p.latencyMs == 4);
+            } else if (p.id == "lan:dev-lan-only") {
+                sawPureLan = true;
+                CHECK(p.available && p.networkPath == "lan" && p.url == "http://192.168.1.77:7444");
+                CHECK(p.latencyMs && *p.latencyMs == 2);
+            }
+        }
+        CHECK(sawOnlineTs && sawRecoveredLan && sawPureLan);
+    }
+
+    // 6. Compile-time auto-update URL defaults to empty (disabled) when unset
+    {
+        CHECK(std::wstring(updater::kManifestUrl) == L"" TAILREMOTE_UPDATE_URL);
+        if (updater::kManifestUrl[0] == L'\0') {
+            auto r = updater::checkForUpdates("en", false, "");
+            CHECK(r.ok);
+            CHECK(!r.updateAvailable);
+        }
     }
 
     std::puts("test_direct_network: ALL PASSED");

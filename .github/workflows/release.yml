@@ -194,6 +194,7 @@ jobs:
       - name: Build and package macOS app
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAILREMOTE_UPDATE_URL: ${{ vars.TAILREMOTE_UPDATE_URL }}
         run: ./macos/release.sh
 
       - name: macOS Release smoke gate
@@ -290,8 +291,10 @@ jobs:
 
       - name: Build and package Windows x64
         shell: pwsh
+        env:
+          TAILREMOTE_UPDATE_URL: ${{ vars.TAILREMOTE_UPDATE_URL }}
         run: |
-          ./windows/release.ps1 -Architecture x64 -Version "${{ needs.meta.outputs.version }}"
+          ./windows/release.ps1 -Architecture x64 -Version "${{ needs.meta.outputs.version }}" -UpdateUrl "$env:TAILREMOTE_UPDATE_URL"
 
       - name: Windows Release GUI smoke & deterministic fuzzer
         shell: pwsh
@@ -453,7 +456,8 @@ jobs:
         run: |
           cmake -S linux -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DTAILREMOTE_VERSION="${{ needs.meta.outputs.version }}"
+            -DTAILREMOTE_VERSION="${{ needs.meta.outputs.version }}" \
+            -DTAILREMOTE_UPDATE_URL="${{ vars.TAILREMOTE_UPDATE_URL }}"
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 

@@ -167,6 +167,8 @@ jobs:
           echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
 
       - name: Build Mbed TLS and Intel macOS app (fork-signed)
+        env:
+          TAILREMOTE_UPDATE_URL: ${{ vars.TAILREMOTE_UPDATE_URL }}
         run: |
           if [[ -z "${SIGN_IDENTITY:-}" ]]; then
             echo "::error::SIGN_IDENTITY is not set; refusing to build with ad-hoc signing."

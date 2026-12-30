@@ -8,8 +8,13 @@ extension AppUpdater {
     func fetchManifest(
         completion: @escaping @MainActor (Result<UpdateManifest, Error>) -> Void
     ) {
+        guard let endpoint = manifestEndpoint else {
+            completion(.failure(NSError(domain: "TailRemoteUpdater", code: 0, userInfo: [
+                NSLocalizedDescriptionKey: "Automatic update URL is not configured."
+            ])))
+            return
+        }
         let config = makeSessionConfiguration()
-        let endpoint = manifestEndpoint
         DispatchQueue.global(qos: .utility).async {
             config.timeoutIntervalForRequest = 10
             config.timeoutIntervalForResource = 15

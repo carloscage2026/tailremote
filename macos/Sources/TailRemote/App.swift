@@ -619,6 +619,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 status: "peer=\(fallbackTitle), tailscaleConnected=\(self.host.access != nil), networkError=\(self.host.networkError ?? "none")"
             )
         }
+        if let matchedPeer = peers.first(where: { $0.id == id }),
+           matchedPeer.networkPath == "lan",
+           let url = matchedPeer.url {
+            openViewerURL(url, peerName: matchedPeer.name) { [weak self] openResult in
+                guard let self else { return }
+                let cooldown: TimeInterval = openResult.focusedExisting ? 0.5 : 2.0
+                DispatchQueue.main.asyncAfter(deadline: .now() + cooldown) { [weak self] in
+                    self?.openingPeerIDs.removeAll { $0 == id }
+                }
+            }
+            return
+        }
         TSAccess.peers { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }

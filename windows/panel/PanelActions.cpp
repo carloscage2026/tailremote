@@ -380,8 +380,6 @@ void sendWireGuardAction(std::string payload) {
 void beginDiscovery(bool background) {
     if (discovering || IsIconic(window))
         return;
-    if (background && model.url.empty() && model.directEnabled && !model.wgEnabled)
-        return;
     discovering = true;
     auto owner = window;
     std::thread([owner, background] {
@@ -406,12 +404,13 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
     bool changed = (stalePeers != prevStale);
     if (result && *result != peers) {
         changed = true;
-        std::wstring dns = (focused >= FirstPeer && size_t(focused - FirstPeer) < peers.size())
-            ? peers[focused - FirstPeer].dns
+        std::wstring focusedKey = (focused >= FirstPeer && size_t(focused - FirstPeer) < peers.size())
+            ? peerFeedbackKey(peers[focused - FirstPeer])
             : L"";
         peers = std::move(*result);
         if (focused >= FirstPeer) {
-            auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer &p) { return p.dns == dns; });
+            auto peer = std::find_if(peers.begin(), peers.end(),
+                                     [&](const Peer &p) { return peerFeedbackKey(p) == focusedKey; });
             focused = peer == peers.end() ? Login : FirstPeer + int(peer - peers.begin());
         }
         if (hovered >= FirstPeer) hovered = 0;
@@ -443,10 +442,11 @@ void connectPeer(size_t i) {
     if (i >= peers.size())
         return;
     const ULONGLONG now = GetTickCount64();
-    if (isPeerConnecting(peers[i].dns))
+    const std::wstring key = peerFeedbackKey(peers[i]);
+    if (isPeerConnecting(key))
         return;
     auto armCooldown = [&](ULONGLONG ms) {
-        connectingPeers[peers[i].dns] = GetTickCount64() + ms;
+        connectingPeers[key] = GetTickCount64() + ms;
         ULONGLONG nextExpiry = 0;
         const ULONGLONG cur = GetTickCount64();
         for (const auto &kv : connectingPeers) {
@@ -461,7 +461,7 @@ void connectPeer(size_t i) {
         armCooldown(600);
         return;
     }
-    std::wstring url = (peers[i].networkPath == "wireguard" && !peers[i].url.empty())
+    std::wstring url = !peers[i].url.empty()
         ? peers[i].url
         : (L"https://" + peers[i].dns + L":7443");
     if (openUrl(url, /*appMode=*/true)) {

@@ -4,17 +4,31 @@ cd "$(dirname "$0")"
 
 configuration=${CONFIGURATION:-release}
 ui_test=${TAILREMOTE_UI_TEST:-0}
-for arg in "$@"; do
-    case "$arg" in
+update_url=${TAILREMOTE_UPDATE_URL:-}
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --release) configuration=release ;;
         --debug) configuration=debug ;;
         --ui-test) ui_test=1 ;;
+        --update-url)
+            if [[ $# -lt 2 ]]; then
+                echo "Missing value for --update-url" >&2
+                exit 2
+            fi
+            update_url="$2"
+            shift
+            ;;
+        --update-url=*)
+            update_url="${1#*=}"
+            ;;
         *)
-            echo "Unknown argument: $arg" >&2
+            echo "Unknown argument: $1" >&2
             exit 2
             ;;
     esac
+    shift
 done
+export TAILREMOTE_UPDATE_URL="$update_url"
 sdk_version=$(xcrun --show-sdk-version)
 arch=${ARCH:-$(uname -m)}
 build_flags=(

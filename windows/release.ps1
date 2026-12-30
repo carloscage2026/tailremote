@@ -2,6 +2,7 @@
 param(
     [ValidateSet('x64')][string]$Architecture='x64',
     [string]$Version='2.0.0',
+    [string]$UpdateUrl=$env:TAILREMOTE_UPDATE_URL,
     [string]$Cache=(Join-Path $env:LOCALAPPDATA 'TailRemoteBuild'),
     [string]$OutputDir=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'),
     [string]$SignThumbprint=$env:SIGN_THUMBPRINT,
@@ -44,7 +45,7 @@ function Invoke-CodeSign([string]$FilePath) {
 if ($SkipBuild) {
     $out=Join-Path (Resolve-Path $Cache).Path "build-$Architecture\Release"
 } else {
-    $buildArgs=@{ Architecture=$Architecture; Version=$Version; Cache=$Cache }
+    $buildArgs=@{ Architecture=$Architecture; Version=$Version; UpdateUrl=$UpdateUrl; Cache=$Cache }
     $out=(& "$PSScriptRoot/build.ps1" @buildArgs | Select-Object -Last 1)
 }
 $exePath=Join-Path $out 'TailRemote.exe'

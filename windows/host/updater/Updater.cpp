@@ -158,6 +158,11 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
 
     std::string body, err;
     const std::wstring url = manifestUrlOverride.empty() ? std::wstring(kManifestUrl) : manifestUrlOverride;
+    if (url.empty()) {
+        res.ok = true;
+        res.updateAvailable = false;
+        return res;
+    }
     if (!httpGetToString(url, body, err)) {
         res.error = err;
         return res;
@@ -348,6 +353,7 @@ void RemoteManager::checkIfStale(const std::string& resolvedLang, const std::str
 }
 
 void RemoteManager::checkAsync(const std::string& resolvedLang, const std::string& skippedVersion) {
+    if (!kManifestUrl || kManifestUrl[0] == L'\0') return;
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->checking || impl_->installPending ||

@@ -11,7 +11,7 @@ int hovered = 0, pressedControl = 0, focused = 0;
 int pressedPeerRelay = -1;
 int pressedPeerName = -1;
 static int hoveredPeerName = -1;
-std::wstring copiedPeerDns;
+std::wstring copiedPeerKey;
 bool keyboardFocus = false;
 float tabAnim = 0;
 HWND tooltipHwnd = nullptr;
@@ -208,7 +208,7 @@ static LRESULT onLeftButtonUp(HWND w, LPARAM b) {
     if (nameIdx >= 0) {
         if (nameIdx == hitPeerName(pt) && size_t(nameIdx) < peers.size() && !peers[nameIdx].url.empty()) {
             copyTextToClipboard(peers[nameIdx].url);
-            copiedPeerDns = peers[nameIdx].dns;
+            copiedPeerKey = peerFeedbackKey(peers[nameIdx]);
             SetTimer(w, 11, 1500, nullptr);
             invalidateControl(FirstPeer + nameIdx);
         }

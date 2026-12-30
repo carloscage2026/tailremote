@@ -38,12 +38,18 @@ void registerPeersRoute(http::Server& server, HostState& state, std::function<vo
         bool online = false;
         std::shared_ptr<wg::Runtime> wgRt;
         bool wgOn = false;
+        std::shared_ptr<DirectMdnsBrowser> lanBrowser;
+        std::string selfDeviceId;
+        uint16_t selfDirectPort = 0;
         {
             std::lock_guard lock(state.mutex);
             online = !state.net.authority.empty();
             peers = state.net.peers;
             wgOn = state.wgCfg.enabled;
             wgRt = state.wgRuntime;
+            lanBrowser = state.lanMdnsBrowser;
+            selfDeviceId = state.selfDeviceId;
+            selfDirectPort = state.boundDirectPort;
         }
         auto writePeers = [&](const std::vector<TailnetPeer>& list, bool complete) {
             auto outDoc = MutJsonDoc::array();
@@ -91,6 +97,37 @@ void registerPeersRoute(http::Server& server, HostState& state, std::function<vo
                 if (!dup) merged.push_back(std::move(wp));
             }
         }
+        if (lanBrowser) {
+            std::vector<std::string> selfIPs;
+            if (selfDirectPort > 0) {
+                for (const auto& iface : listDirectInterfaces()) {
+                    selfIPs.push_back(iface.address);
+                }
+            }
+            auto lanPeers = lanBrowser->discoverPeers(refresh, selfDeviceId, selfIPs, selfDirectPort);
+            for (auto& lp : lanPeers) {
+                bool skipOnlineDup = false;
+                size_t replaceIdx = merged.size();
+                if (!lp.deviceId.empty()) {
+                    for (size_t i = 0; i < merged.size(); ++i) {
+                        if (!merged[i].deviceId.empty() &&
+                            _stricmp(merged[i].deviceId.c_str(), lp.deviceId.c_str()) == 0) {
+                            if (merged[i].available) {
+                                skipOnlineDup = true;
+                                break;
+                            }
+                            replaceIdx = i;
+                        }
+                    }
+                }
+                if (skipOnlineDup) continue;
+                if (replaceIdx < merged.size()) {
+                    merged[replaceIdx] = std::move(lp);
+                } else {
+                    merged.push_back(std::move(lp));
+                }
+            }
+        }
         writePeers(merged, true);
     });
 }
@@ -136,6 +173,11 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     }
     state.wgCfg = test ? wg::WgConfig{} : wg::loadWgConfig();
     state.restorePending = state.physicalModes;
+    if (!test && !options) {
+        state.selfDeviceId = settings::loadOrCreateDeviceId();
+        state.lanMdnsBrowser = std::make_shared<DirectMdnsBrowser>();
+        state.lanMdnsBrowser->start();
+    }
 
     http::Server server;
     if (!server.wsaOk()) {
@@ -568,6 +610,10 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         directServer = std::move(srv);
         boundDirectPort = next.port;
+        {
+            std::lock_guard lock(mutex);
+            state.boundDirectPort = next.port;
+        }
         directBindPending.store(false, std::memory_order_release);
         directThread = std::move(nextThread);
         syncMdnsLocked();
@@ -933,6 +979,10 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     log::info("host", "HTTP server loop returned; shutting down");
     stopWgServer();
     stopDirectServer();
+    if (state.lanMdnsBrowser) {
+        state.lanMdnsBrowser->stop();
+        state.lanMdnsBrowser.reset();
+    }
     maintenance.request_stop();
     maintenance.join();
     directMdns.stop();

@@ -1,4 +1,5 @@
 import AppKit
+import CBuildConfig
 import Foundation
 
 @MainActor
@@ -6,7 +7,11 @@ final class AppUpdater {
     static let shared = AppUpdater()
     static let didChangeNotification = Notification.Name("TailRemoteAppUpdaterDidChange")
 
-    nonisolated static let manifestURL = URL(string: "https://updates.tailremote.com/latest.json")!
+    nonisolated static var manifestURL: URL? {
+        let raw = String(cString: tr_update_manifest_url()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        return URL(string: raw)
+    }
     private static let appBundleRequiredMessage = "Automatic updates are only available when running from TailRemote.app."
 
     enum State: Equatable {
@@ -27,7 +32,7 @@ final class AppUpdater {
     }
     var onStateChanged: (([String: Any]) -> Void)?
     private(set) var lastAvailableRelease: UpdateRelease?
-    let manifestEndpoint: URL
+    let manifestEndpoint: URL?
     let now: () -> Date
     private var manifestCheckInFlight = false
     private var pendingManualAlert = false
@@ -37,7 +42,7 @@ final class AppUpdater {
     private let cachedInitialVersion: String?
 
     init(
-        manifestURL: URL = AppUpdater.manifestURL,
+        manifestURL: URL? = AppUpdater.manifestURL,
         now: @escaping () -> Date = Date.init,
         makeSessionConfiguration: @escaping () -> URLSessionConfiguration = { .ephemeral },
         executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() }
@@ -93,6 +98,20 @@ final class AppUpdater {
     }
 
     private func requireInstalledApp() throws -> InstalledAppBundle {
+        guard manifestEndpoint != nil else {
+            lastCheckedAt = now()
+            if manual {
+                state = .idle
+                if showAlerts, let installed = resolveInstalledApp() {
+                    showInfoAlert(
+                        title: AppLanguage.t("update.upToDateTitle"),
+                        body: AppLanguage.t("update.upToDateBody", ["version": installed.version])
+                    )
+                }
+            }
+            completion?(nil)
+            return
+        }
         guard let installed = resolveInstalledApp() else {
             throw NSError(domain: "TailRemoteUpdater", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: Self.appBundleRequiredMessage
@@ -111,7 +130,7 @@ final class AppUpdater {
     }
 
     func startAutomaticChecks() {
-        guard periodicTimer == nil else { return }
+        guard periodicTimer == nil, manifestEndpoint != nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .seconds(6), repeating: .seconds(24 * 60 * 60), leeway: .seconds(60))
         timer.setEventHandler { [weak self] in
@@ -142,6 +161,20 @@ final class AppUpdater {
             return
         default:
             break
+        }
+        guard manifestEndpoint != nil else {
+            lastCheckedAt = now()
+            if manual {
+                state = .idle
+                if showAlerts, let installed = resolveInstalledApp() {
+                    showInfoAlert(
+                        title: AppLanguage.t("update.upToDateTitle"),
+                        body: AppLanguage.t("update.upToDateBody", ["version": installed.version])
+                    )
+                }
+            }
+            completion?(nil)
+            return
         }
         guard let installed = resolveInstalledApp() else {
             if manual {
@@ -448,7 +481,7 @@ final class AppUpdater {
             summary: summary,
             context: context,
             rawError: rawError,
-            status: "currentVersion=\(currentVersion), manifestURL=\(Self.manifestURL.absoluteString)"
+            status: "currentVersion=\(currentVersion), manifestURL=\(manifestEndpoint?.absoluteString ?? "disabled")"
         )
     }
 }

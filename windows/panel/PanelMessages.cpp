@@ -35,7 +35,7 @@ LRESULT handlePanelTimer(HWND w, UINT_PTR timer) {
     }
     if (timer == 11) {
         KillTimer(w, 11);
-        copiedPeerDns.clear();
+        copiedPeerKey.clear();
         for (int id = FirstPeer; id < int(controls.size()); ++id)
             invalidateControl(id);
     }
@@ -199,9 +199,9 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
         return 0;
     case uiaActivateMsg: {
         if (b) {
-            std::unique_ptr<std::wstring> dns(reinterpret_cast<std::wstring *>(b));
+            std::unique_ptr<std::wstring> key(reinterpret_cast<std::wstring *>(b));
             for (size_t i = 0; i < peers.size(); ++i) {
-                if (peers[i].dns == *dns) {
+                if (peerFeedbackKey(peers[i]) == *key || peers[i].dns == *key) {
                     activate(FirstPeer + int(i));
                     break;
                 }

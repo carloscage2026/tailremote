@@ -653,3 +653,388 @@ bool tr_mdns_matches(const tr_mdns_t *mdns, const tr_mdns_config_t *cfg) {
            strcmp(mdns->cfg.scheme, cfg->scheme) == 0 &&
            strcmp(mdns->cfg.url, cfg->url) == 0;
 }
+
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static bool is_usable_lan_ipv4(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    struct in_addr a;
+    if (inet_pton(AF_INET, ip, &a) != 1) return false;
+    uint32_t h = ntohl(a.s_addr);
+    uint8_t first = (uint8_t)((h >> 24) & 0xFFu);
+    uint8_t second = (uint8_t)((h >> 16) & 0xFFu);
+    if (first == 0 || first == 127 || first >= 224) return false;
+    if (first == 169 && second == 254) return false;
+    if (first == 198 && (second == 18 || second == 19)) return false;
+    return true;
+}
+
+static bool ends_with_svc_type(const char *fqdn) {
+    size_t flen = strlen(fqdn);
+    size_t slen = strlen(TR_MDNS_SVC_TYPE);
+    if (flen <= slen + 1) return false;
+    return fqdn[flen - slen - 1] == '.' && ascii_ieq(fqdn + flen - slen, TR_MDNS_SVC_TYPE);
+}
+
+size_t tr_mdns_build_ptr_query(uint8_t *out, size_t out_cap) {
+    if (!out || out_cap < 12) return 0;
+    dns_writer_t w = {out, out_cap, 0, false};
+    w_u16(&w, 0);
+    w_u16(&w, 0);
+    w_u16(&w, 1);
+    w_u16(&w, 0);
+    w_u16(&w, 0);
+    w_u16(&w, 0);
+    w_name(&w, TR_MDNS_SVC_TYPE);
+    w_u16(&w, DNS_TYPE_PTR);
+    w_u16(&w, DNS_CLASS_IN);
+    return w.overflow ? 0 : w.pos;
+}
+
+typedef struct {
+    char instance_name[192];
+    char display_name[128];
+    char os[32];
+    char device_id[128];
+    char txt_host[64];
+    char srv_target[192];
+    char scheme[16];
+    char tailscale_url[256];
+    uint16_t srv_port;
+    uint16_t txt_port;
+    uint32_t ttl;
+    bool has_ptr;
+    bool has_srv;
+    bool has_txt;
+} mdns_partial_t;
+
+typedef struct {
+    char host[192];
+    char ip[64];
+} mdns_host_a_t;
+
+static mdns_partial_t *find_or_add_partial(mdns_partial_t *arr, size_t *count, size_t cap,
+                                           const char *inst_name) {
+    for (size_t i = 0; i < *count; ++i) {
+        if (ascii_ieq(arr[i].instance_name, inst_name)) return &arr[i];
+    }
+    if (*count >= cap) return NULL;
+    mdns_partial_t *p = &arr[(*count)++];
+    memset(p, 0, sizeof(*p));
+    snprintf(p->instance_name, sizeof(p->instance_name), "%s", inst_name);
+    p->ttl = TR_MDNS_TTL;
+    return p;
+}
+
+size_t tr_mdns_parse_response(const uint8_t *pkt, size_t pkt_len,
+                              tr_mdns_lan_peer_t *out, size_t max_out) {
+    if (!pkt || pkt_len < 12 || !out || max_out == 0) return 0;
+    uint16_t flags = rd_u16(pkt + 2);
+    if ((flags & 0x8000u) == 0 || (flags & 0x000Fu) != 0) return 0;
+
+    uint16_t qdcount = rd_u16(pkt + 4);
+    uint16_t ancount = rd_u16(pkt + 6);
+    uint16_t nscount = rd_u16(pkt + 8);
+    uint16_t arcount = rd_u16(pkt + 10);
+
+    size_t off = 12;
+    for (uint16_t i = 0; i < qdcount; ++i) {
+        char ignored[256];
+        if (!dns_read_name(pkt, pkt_len, &off, ignored, sizeof(ignored)) || off + 4 > pkt_len) {
+            return 0;
+        }
+        off += 4;
+    }
+
+    enum { MAX_PARTIALS = 32, MAX_A_RECS = 32 };
+    mdns_partial_t partials[MAX_PARTIALS];
+    size_t partial_count = 0;
+    mdns_host_a_t a_recs[MAX_A_RECS];
+    size_t a_count = 0;
+
+    size_t total_rr = (size_t)ancount + (size_t)nscount + (size_t)arcount;
+    for (size_t i = 0; i < total_rr && off < pkt_len; ++i) {
+        char rr_name[256];
+        if (!dns_read_name(pkt, pkt_len, &off, rr_name, sizeof(rr_name))) break;
+        if (off + 10 > pkt_len) break;
+        uint16_t rr_type = rd_u16(pkt + off);
+        uint16_t rr_class = (uint16_t)(rd_u16(pkt + off + 2) & 0x7FFFu);
+        uint32_t rr_ttl = rd_u32(pkt + off + 4);
+        uint16_t rdlen = rd_u16(pkt + off + 8);
+        off += 10;
+        if (off + rdlen > pkt_len) break;
+        size_t rdata_start = off;
+        size_t rdata_end = off + rdlen;
+        off = rdata_end;
+
+        if (rr_class != DNS_CLASS_IN) continue;
+        if (i >= ancount && i < (size_t)ancount + (size_t)nscount) continue;
+
+        if (rr_type == DNS_TYPE_PTR && ascii_ieq(rr_name, TR_MDNS_SVC_TYPE)) {
+            size_t poff = rdata_start;
+            char target[256];
+            if (!dns_read_name(pkt, pkt_len, &poff, target, sizeof(target))) continue;
+            if (!ends_with_svc_type(target)) continue;
+            mdns_partial_t *p = find_or_add_partial(partials, &partial_count, MAX_PARTIALS, target);
+            if (!p) continue;
+            p->has_ptr = true;
+            p->ttl = rr_ttl;
+        } else if (rr_type == DNS_TYPE_SRV && ends_with_svc_type(rr_name)) {
+            if (rdlen < 7) continue;
+            uint16_t port = rd_u16(pkt + rdata_start + 4);
+            size_t toff = rdata_start + 6;
+            char target[256];
+            if (!dns_read_name(pkt, pkt_len, &toff, target, sizeof(target))) continue;
+            mdns_partial_t *p = find_or_add_partial(partials, &partial_count, MAX_PARTIALS, rr_name);
+            if (!p) continue;
+            p->has_srv = true;
+            p->srv_port = port;
+            snprintf(p->srv_target, sizeof(p->srv_target), "%s", target);
+            if (p->ttl == 0 || rr_ttl < p->ttl) p->ttl = rr_ttl;
+        } else if (rr_type == DNS_TYPE_TXT && ends_with_svc_type(rr_name)) {
+            mdns_partial_t *p = find_or_add_partial(partials, &partial_count, MAX_PARTIALS, rr_name);
+            if (!p) continue;
+            p->has_txt = true;
+            if (!p->has_ptr && !p->has_srv) p->ttl = rr_ttl;
+            else if (rr_ttl == 0) p->ttl = 0;
+
+            size_t toff = rdata_start;
+            while (toff < rdata_end) {
+                uint8_t slen = pkt[toff++];
+                if (toff + slen > rdata_end) break;
+                char kv[256];
+                memcpy(kv, pkt + toff, slen);
+                kv[slen] = '\0';
+                toff += slen;
+                char *eq = strchr(kv, '=');
+                if (!eq || eq == kv) continue;
+                *eq = '\0';
+                const char *k = kv;
+                const char *v = eq + 1;
+                if (ascii_ieq(k, "name")) {
+                    trim_ascii_copy(v, p->display_name, sizeof(p->display_name));
+                } else if (ascii_ieq(k, "os")) {
+                    trim_ascii_copy(v, p->os, sizeof(p->os));
+                } else if (ascii_ieq(k, "id")) {
+                    trim_ascii_copy(v, p->device_id, sizeof(p->device_id));
+                } else if (ascii_ieq(k, "host")) {
+                    trim_ascii_copy(v, p->txt_host, sizeof(p->txt_host));
+                } else if (ascii_ieq(k, "scheme")) {
+                    trim_ascii_copy(v, p->scheme, sizeof(p->scheme));
+                    for (char *c = p->scheme; *c; ++c) *c = (char)tolower((unsigned char)*c);
+                } else if (ascii_ieq(k, "url")) {
+                    trim_ascii_copy(v, p->tailscale_url, sizeof(p->tailscale_url));
+                } else if (ascii_ieq(k, "port")) {
+                    char *endp = NULL;
+                    unsigned long pv = strtoul(v, &endp, 10);
+                    if (endp && endp != v && pv > 0 && pv <= 65535) {
+                        p->txt_port = (uint16_t)pv;
+                    }
+                }
+            }
+        } else if (rr_type == DNS_TYPE_A && rdlen == 4 && rr_ttl > 0 && a_count < MAX_A_RECS) {
+            struct in_addr addr;
+            memcpy(&addr.s_addr, pkt + rdata_start, 4);
+            char ip_buf[INET_ADDRSTRLEN] = {0};
+            if (inet_ntop(AF_INET, &addr, ip_buf, sizeof(ip_buf)) && is_usable_lan_ipv4(ip_buf)) {
+                snprintf(a_recs[a_count].host, sizeof(a_recs[a_count].host), "%s", rr_name);
+                snprintf(a_recs[a_count].ip, sizeof(a_recs[a_count].ip), "%s", ip_buf);
+                a_count++;
+            }
+        }
+    }
+
+    size_t out_count = 0;
+    for (size_t i = 0; i < partial_count && out_count < max_out; ++i) {
+        const mdns_partial_t *p = &partials[i];
+        tr_mdns_lan_peer_t *d = &out[out_count++];
+        memset(d, 0, sizeof(*d));
+        d->latency_ms = -1;
+        d->ttl = p->ttl;
+        snprintf(d->instance_name, sizeof(d->instance_name), "%s", p->instance_name);
+        if (p->display_name[0]) {
+            snprintf(d->display_name, sizeof(d->display_name), "%s", p->display_name);
+        } else if (ends_with_svc_type(p->instance_name)) {
+            size_t len = strlen(p->instance_name) - strlen(TR_MDNS_SVC_TYPE) - 1;
+            if (len >= sizeof(d->display_name)) len = sizeof(d->display_name) - 1;
+            memcpy(d->display_name, p->instance_name, len);
+            d->display_name[len] = '\0';
+        }
+        snprintf(d->os, sizeof(d->os), "%s", p->os);
+        snprintf(d->device_id, sizeof(d->device_id), "%s", p->device_id);
+        snprintf(d->tailscale_url, sizeof(d->tailscale_url), "%s", p->tailscale_url);
+
+        if (p->scheme[0] == '\0' || strcmp(p->scheme, "http") == 0) {
+            snprintf(d->scheme, sizeof(d->scheme), "http");
+        } else if (strcmp(p->scheme, "https") == 0) {
+            snprintf(d->scheme, sizeof(d->scheme), "https");
+        }
+
+        if (p->txt_host[0] && is_usable_lan_ipv4(p->txt_host)) {
+            snprintf(d->host_ip, sizeof(d->host_ip), "%s", p->txt_host);
+        } else if (p->srv_target[0]) {
+            for (size_t k = 0; k < a_count; ++k) {
+                if (ascii_ieq(a_recs[k].host, p->srv_target)) {
+                    snprintf(d->host_ip, sizeof(d->host_ip), "%s", a_recs[k].ip);
+                    break;
+                }
+            }
+        }
+
+        bool has_direct_txt = p->txt_host[0] || p->scheme[0] || p->txt_port > 0;
+        if (has_direct_txt || p->tailscale_url[0] == '\0') {
+            d->port = p->txt_port > 0 ? p->txt_port : p->srv_port;
+        }
+    }
+    return out_count;
+}
+
+static int tcp_probe_latency_ms(const char *host, uint16_t port, int timeout_ms) {
+    if (!host || !host[0] || port == 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) return -1;
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (fd < 0) return -1;
+
+    int64_t t0 = monotonic_ms();
+    int rc = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        int ms = (int)(monotonic_ms() - t0);
+        close(fd);
+        return ms > 0 ? ms : 1;
+    }
+    if (errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int prc = poll(&pfd, 1, timeout_ms);
+    if (prc > 0 && (pfd.revents & POLLOUT) && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+            int ms = (int)(monotonic_ms() - t0);
+            close(fd);
+            return ms > 0 ? ms : 1;
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+size_t tr_mdns_discover_lan_peers(const char *self_device_id,
+                                  uint16_t self_direct_port,
+                                  int wait_ms,
+                                  tr_mdns_lan_peer_t *out,
+                                  size_t max_out) {
+    if (!out || max_out == 0) return 0;
+    if (wait_ms <= 0) wait_ms = 350;
+
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_UDP);
+    if (fd < 0) return 0;
+
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_port = htons(0);
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (const struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+        close(fd);
+        return 0;
+    }
+
+    uint8_t qbuf[256];
+    size_t qlen = tr_mdns_build_ptr_query(qbuf, sizeof(qbuf));
+    if (qlen > 0) {
+        mdns_send_multicast(fd, qbuf, qlen);
+    }
+
+    tr_mdns_lan_peer_t *candidates = calloc(max_out, sizeof(*candidates));
+    if (!candidates) {
+        close(fd);
+        return 0;
+    }
+    size_t cand_count = 0;
+
+    int64_t deadline = monotonic_ms() + wait_ms;
+    for (;;) {
+        int64_t rem = deadline - monotonic_ms();
+        if (rem <= 0) break;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, (int)rem);
+        if (prc <= 0) {
+            if (prc < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (!(pfd.revents & POLLIN)) continue;
+
+        uint8_t rx[2048];
+        struct sockaddr_in src;
+        socklen_t srclen = sizeof(src);
+        ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&src, &srclen);
+        if (n < 12) continue;
+
+        tr_mdns_lan_peer_t parsed[16];
+        size_t pn = tr_mdns_parse_response(rx, (size_t)n, parsed, 16);
+        for (size_t i = 0; i < pn; ++i) {
+            const tr_mdns_lan_peer_t *rec = &parsed[i];
+            if (rec->ttl == 0 || rec->port == 0 || !is_usable_lan_ipv4(rec->host_ip)) continue;
+            if (rec->scheme[0] == '\0') continue;
+            if (self_device_id && self_device_id[0] && rec->device_id[0] &&
+                ascii_ieq(self_device_id, rec->device_id)) {
+                continue;
+            }
+            (void)self_direct_port;
+
+            bool dup = false;
+            for (size_t j = 0; j < cand_count; ++j) {
+                if ((rec->device_id[0] && candidates[j].device_id[0] &&
+                     ascii_ieq(rec->device_id, candidates[j].device_id)) ||
+                    (strcmp(rec->host_ip, candidates[j].host_ip) == 0 &&
+                     rec->port == candidates[j].port)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && cand_count < max_out) {
+                candidates[cand_count++] = *rec;
+            }
+        }
+    }
+    close(fd);
+
+    size_t out_count = 0;
+    for (size_t i = 0; i < cand_count && out_count < max_out; ++i) {
+        int ms = tcp_probe_latency_ms(candidates[i].host_ip, candidates[i].port, 800);
+        if (ms > 0) {
+            candidates[i].latency_ms = ms;
+            out[out_count++] = candidates[i];
+        }
+    }
+    free(candidates);
+    return out_count;
+}

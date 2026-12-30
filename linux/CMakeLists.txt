@@ -228,8 +228,12 @@ target_include_directories(tailremote PRIVATE
 if(NOT DEFINED TAILREMOTE_VERSION)
   set(TAILREMOTE_VERSION "2.0.0")
 endif()
+set(TAILREMOTE_UPDATE_URL "" CACHE STRING "Compile-time auto-update manifest URL (empty disables auto-update)")
+string(REPLACE "\\" "\\\\" _tr_update_url_esc "${TAILREMOTE_UPDATE_URL}")
+string(REPLACE "\"" "\\\"" _tr_update_url_esc "${_tr_update_url_esc}")
 target_compile_definitions(tailremote PRIVATE
   TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
+  TR_UPDATE_DEFAULT_URL="${_tr_update_url_esc}"
   TAILREMOTE_HAS_VAAPI=1
   _GNU_SOURCE
 )

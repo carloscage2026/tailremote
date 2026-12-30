@@ -30,8 +30,10 @@ typedef struct {
     bool incoming;
     bool is_relayed;
     bool is_peer_relay;
+    bool is_lan;
     bool can_wake;
     bool is_desktop;
+    char device_id[128];
     int latency_ms; /* < 0 if unknown */
     int probe_misses;
     int64_t last_seen_epoch;

@@ -341,10 +341,6 @@ final class HubViewModel {
         background: Bool = false,
         completion: (@MainActor () -> Void)? = nil
     ) {
-        if background && host.access == nil && directEnabled {
-            completion?()
-            return
-        }
         updater.checkIfStale()
         guard !refreshInFlight else {
             completion?()
@@ -369,13 +365,33 @@ final class HubViewModel {
                 completion?()
                 return
             }
-            guard let access = self.host.access else {
-                self.performBatch {
-                    self.peers = []
-                    self.discoveryError = self.host.networkError
+            let selfIPs = Set(self.directInterfaces.map(\.address))
+            let selfPort: UInt16? = self.directEnabled ? self.directPort : nil
+            let finishWithLAN: @MainActor ([DesktopPeer], String?) -> Void = { [weak self] basePeers, baseError in
+                DirectNetworkBrowser.shared.discoverPeers(
+                    selfDeviceId: SettingsStore.localDeviceID,
+                    selfIPs: selfIPs,
+                    selfDirectPort: selfPort,
+                    waitIfEmpty: !background
+                ) { lanFound in
+                    DispatchQueue.main.async {
+                        guard let self else {
+                            completion?()
+                            return
+                        }
+                        let combined = DirectNetworkBrowser.mergeLanPeers(existing: basePeers, lanPeers: lanFound)
+                        let merged = self.reconcileViewing(combined, since: startEpoch)
+                        self.performBatch {
+                            self.discoveryError = merged.isEmpty ? baseError : nil
+                            self.peers = merged
+                        }
+                        self.onPeersUpdated(merged)
+                        finish()
+                    }
                 }
-                self.onPeersUpdated([])
-                finish()
+            }
+            guard let access = self.host.access else {
+                finishWithLAN([], self.host.networkError)
                 return
             }
             let onPartial: @Sendable ([DesktopPeer]) -> Void = { [weak self] partial in
@@ -397,24 +413,14 @@ final class HubViewModel {
                 recent: self.readRecent(),
                 nodes: access.peers,
                 onPartial: onPartial
-            ) { [weak self] result in
+            ) { result in
                 DispatchQueue.main.async {
-                    guard let self else {
-                        completion?()
-                        return
-                    }
                     switch result {
                     case .success(let found):
-                        let merged = self.reconcileViewing(found, since: startEpoch)
-                        self.performBatch {
-                            self.discoveryError = nil
-                            self.peers = merged
-                        }
-                        self.onPeersUpdated(merged)
+                        finishWithLAN(found, nil)
                     case .failure(let error):
-                        self.discoveryError = error.localizedDescription
+                        finishWithLAN([], error.localizedDescription)
                     }
-                    finish()
                 }
             }
         }

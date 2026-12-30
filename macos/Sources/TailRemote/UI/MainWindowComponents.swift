@@ -557,6 +557,7 @@ final class PeerRow {
         let isViewing = peer.available && peer.viewing && !incoming
         let isRelayed = peer.networkPath?.hasPrefix("relay:") == true
         let isPeerRelay = peer.networkPath == "peer-relay"
+        let isLAN = peer.networkPath == "lan"
         let relayRegion = isRelayed
             ? String(peer.networkPath!.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
             : ""
@@ -574,7 +575,7 @@ final class PeerRow {
             baseSubtitle = (isRelayed || isPeerRelay) ? "" : lang.t("devices.online")
         }
         let relayText = Self.joinDot(baseSubtitle, relayTag)
-        let directText = Self.joinDot(baseSubtitle, isPeerRelay ? "Peer relay" : nil)
+        let directText = Self.joinDot(baseSubtitle, isPeerRelay ? "Peer relay" : (isLAN ? "LAN" : nil))
 
         badge.configure(
             symbol: peer.deviceType == "desktop" ? "desktopcomputer" : "laptopcomputer",

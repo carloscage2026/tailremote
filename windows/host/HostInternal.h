@@ -1,5 +1,6 @@
 #pragma once
 #include "DirectNetwork.h"
+#include "mdns/DirectMdnsBrowser.h"
 #include "wireguard/WgConfig.h"
 #include "wireguard/WgRuntime.h"
 #include "rtc/Session.h"
@@ -51,6 +52,9 @@ struct HostState {
     PeerCache peerCache;
     DirectConfig directCfg;
     std::string directError;
+    uint16_t boundDirectPort = 0;
+    std::string selfDeviceId;
+    std::shared_ptr<DirectMdnsBrowser> lanMdnsBrowser;
     wg::WgConfig wgCfg;
     std::string wgError;
     std::shared_ptr<wg::Runtime> wgRuntime;

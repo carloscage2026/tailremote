@@ -15,7 +15,7 @@ extern std::vector<Control> controls;
 extern int hovered, pressedControl, focused;
 extern int pressedPeerRelay;
 extern int pressedPeerName;
-extern std::wstring copiedPeerDns;
+extern std::wstring copiedPeerKey;
 constexpr UINT_PTR kPeerNameTooltipId = 9001;
 extern bool keyboardFocus;
 extern float tabAnim;
@@ -59,7 +59,9 @@ struct WakeDonePayload {
 extern tv::FlatMap<std::wstring, bool> wakingPeers;
 extern tv::FlatMap<std::wstring, PeerWakeFeedback> peerWakeFeedback;
 inline std::wstring peerFeedbackKey(const Peer &p) {
-    return !p.dns.empty() ? p.dns : tv::i18n::toWide(p.id);
+    if (!p.id.empty()) return tv::i18n::toWide(p.id);
+    if (!p.dns.empty()) return p.dns;
+    return p.url;
 }
 extern int scrollY;
 extern bool busy, settingsBusy, serviceBusy;

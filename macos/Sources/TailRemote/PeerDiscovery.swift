@@ -548,21 +548,43 @@ enum PeerDiscovery {
     static func discoverJSONPayload(
         nodes: [TSAccess.Node],
         wolCacheURL: URL = SettingsStore.defaultURL,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        includeLAN: Bool = true
     ) async throws -> [[String: Any]] {
-        guard !nodes.isEmpty else { return [] }
-        let peers: [DesktopPeer] = try await withCheckedThrowingContinuation { cont in
-            snapshotQueue.async {
-                let state = snapshots[wolCacheURL]
-                if !forceRefresh, let state, let peers = state.peers {
-                    cont.resume(returning: peers)
-                    if Date().timeIntervalSince(state.refreshed) < 5 || !state.observers.isEmpty { return }
-                    discover(recent: [:], nodes: nodes, wolCacheURL: wolCacheURL) { _ in }
-                } else {
-                    discover(recent: [:], nodes: nodes, wolCacheURL: wolCacheURL) { cont.resume(with: $0) }
+        let tsPeers: [DesktopPeer]
+        if nodes.isEmpty {
+            tsPeers = []
+        } else {
+            tsPeers = try await withCheckedThrowingContinuation { cont in
+                snapshotQueue.async {
+                    let state = snapshots[wolCacheURL]
+                    if !forceRefresh, let state, let peers = state.peers {
+                        cont.resume(returning: peers)
+                        if Date().timeIntervalSince(state.refreshed) < 5 || !state.observers.isEmpty { return }
+                        discover(recent: [:], nodes: nodes, wolCacheURL: wolCacheURL) { _ in }
+                    } else {
+                        discover(recent: [:], nodes: nodes, wolCacheURL: wolCacheURL) { cont.resume(with: $0) }
+                    }
                 }
             }
         }
-        return peersJSONPayload(peers: peers, nodes: nodes)
+        guard includeLAN else {
+            return peersJSONPayload(peers: tsPeers, nodes: nodes)
+        }
+        let selfIPs = Set(DirectNetwork.interfaces().map(\.address))
+        let directCfg = SettingsStore.loadDirectNetwork()
+        let selfPort: UInt16? = directCfg.enabled ? directCfg.port : nil
+        let lanPeers: [DesktopPeer] = await withCheckedContinuation { cont in
+            DirectNetworkBrowser.shared.discoverPeers(
+                selfDeviceId: SettingsStore.localDeviceID,
+                selfIPs: selfIPs,
+                selfDirectPort: selfPort,
+                waitIfEmpty: forceRefresh
+            ) { found in
+                cont.resume(returning: found)
+            }
+        }
+        let merged = DirectNetworkBrowser.mergeLanPeers(existing: tsPeers, lanPeers: lanPeers)
+        return peersJSONPayload(peers: merged, nodes: nodes)
     }
 }

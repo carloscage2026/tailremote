@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 set(TAILREMOTE_VERSION "2.0.0" CACHE STRING "Release version (e.g. 1.0.2 or v1.0.2)")
+set(TAILREMOTE_UPDATE_URL "" CACHE STRING "Compile-time auto-update manifest URL (empty disables auto-update)")
 string(REGEX REPLACE "^[vV]" "" _tv_ver "${TAILREMOTE_VERSION}")
 if(_tv_ver MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)")
   set(TV_NUMERIC_VERSION "${CMAKE_MATCH_1}")
@@ -156,6 +157,7 @@ add_library(host STATIC
   host/wireguard/WgSdpRewrite.cpp
   host/wireguard/WgRuntime.cpp
   host/mdns/DirectMdns.cpp
+  host/mdns/DirectMdnsBrowser.cpp
   host/Firewall.cpp
   host/WakeOnLAN.cpp
   host/I18n.cpp
@@ -165,6 +167,13 @@ add_library(host STATIC
   host/VirtualDisplayPackage.cpp
 )
 target_link_libraries(host PUBLIC rtc tailwg winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof)
+if(NOT "${TAILREMOTE_UPDATE_URL}" STREQUAL "")
+  string(REPLACE "\\" "\\\\" _tv_update_url_esc "${TAILREMOTE_UPDATE_URL}")
+  string(REPLACE "\"" "\\\"" _tv_update_url_esc "${_tv_update_url_esc}")
+  target_compile_definitions(host PUBLIC "TAILREMOTE_UPDATE_URL=\"${_tv_update_url_esc}\"")
+else()
+  target_compile_definitions(host PUBLIC "TAILREMOTE_UPDATE_URL=\"\"")
+endif()
 
 add_executable(TailRemote WIN32
   host/Main.cpp

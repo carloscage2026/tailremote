@@ -522,6 +522,39 @@ int main(void) {
     CHECK(!tr_mdns_matches(dual_mdns, &ts_id_cfg));
     tr_mdns_stop(dual_mdns);
 
+    /* PTR query builder and response parser round-trip */
+    {
+        uint8_t qbuf[128];
+        size_t qlen = tr_mdns_build_ptr_query(qbuf, sizeof(qbuf));
+        CHECK(qlen > 16);
+        CHECK(rd_u16(qbuf + 2) == 0 && rd_u16(qbuf + 4) == 1);
+        CHECK(rd_u16(qbuf + qlen - 4) == 12 && rd_u16(qbuf + qlen - 2) == 1);
+
+        tr_mdns_lan_peer_t parsed[4];
+        uint8_t dual_ann[1024];
+        size_t dual_len = tr_mdns_build_announce(&dual_cfg, 120, dual_ann, sizeof(dual_ann));
+        CHECK(dual_len > 0);
+        size_t dn = tr_mdns_parse_response(dual_ann, dual_len, parsed, 4);
+        CHECK(dn == 1);
+        CHECK(strcmp(parsed[0].device_id, "0123456789abcdef0123456789abcdef") == 0);
+        CHECK(strcmp(parsed[0].host_ip, "192.168.1.55") == 0);
+        CHECK(parsed[0].port == 7444);
+        CHECK(strcmp(parsed[0].scheme, "http") == 0);
+        CHECK(parsed[0].ttl == 120);
+
+        uint8_t ts_ann[1024];
+        size_t ts_len = tr_mdns_build_announce(&ts_id_cfg, 120, ts_ann, sizeof(ts_ann));
+        CHECK(ts_len > 0);
+        size_t tn = tr_mdns_parse_response(ts_ann, ts_len, parsed, 4);
+        CHECK(tn == 1);
+        CHECK(parsed[0].port == 0);
+
+        uint8_t bye_ann[1024];
+        size_t bye_len = tr_mdns_build_announce(&dual_cfg, 0, bye_ann, sizeof(bye_ann));
+        size_t bn = tr_mdns_parse_response(bye_ann, bye_len, parsed, 4);
+        CHECK(bn == 1 && parsed[0].ttl == 0);
+    }
+
     printf("test_mdns: ALL PASSED\n");
     return 0;
 }

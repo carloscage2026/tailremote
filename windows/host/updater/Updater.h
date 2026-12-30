@@ -5,9 +5,13 @@
 #include <string>
 #include <vector>
 
+#ifndef TAILREMOTE_UPDATE_URL
+#define TAILREMOTE_UPDATE_URL ""
+#endif
+
 namespace tv::updater {
 
-inline constexpr const wchar_t* kManifestUrl = L"https://updates.tailremote.com/latest.json";
+inline constexpr const wchar_t* kManifestUrl = L"" TAILREMOTE_UPDATE_URL;
 
 struct UpdateInfo {
     std::string version;
@@ -123,7 +127,7 @@ bool isExecutablePayloadPath(const std::wstring& filePath);
 // Verifies WinVerifyTrust signature and publisher pinning for an update binary.
 bool verifyTrustedUpdateBinary(const std::wstring& filePath, const SignerIdentity& installedSelf);
 
-// Checks https://updates.tailremote.com/latest.json for an update.
+// Checks the compile-time configured manifest URL for an update (no-op if empty).
 CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
                             const std::string& skippedVersion,
                             const std::wstring& manifestUrlOverride = L"");

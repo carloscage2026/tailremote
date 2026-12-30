@@ -213,8 +213,20 @@ static bool normalize_sha256_hex(const char *raw, char out[65]) {
     return true;
 }
 
+static bool url_matches_origin(const char *url, const char *base_url) {
+    if (!url || !base_url || !base_url[0]) return false;
+    const char *scheme_end = strstr(base_url, "://");
+    if (!scheme_end) return false;
+    const char *path_start = strchr(scheme_end + 3, '/');
+    size_t origin_len = path_start ? (size_t)(path_start - base_url) : strlen(base_url);
+    if (origin_len == 0) return false;
+    return strncmp(url, base_url, origin_len) == 0 &&
+           (url[origin_len] == '/' || url[origin_len] == '\0');
+}
+
 static bool is_trusted_pkg_url(const char *url) {
     if (!tr_update_is_safe_url(url)) return false;
+    if (url_matches_origin(url, TR_UPDATE_DEFAULT_URL)) return true;
     return strncmp(url, "https://github.com/LewisOrton/tailremote/releases/download/", 59) == 0 ||
            strncmp(url, "https://dl.tailremote.com/releases/", 35) == 0;
 }
@@ -579,6 +591,11 @@ bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
     const char *url = getenv("TAILREMOTE_UPDATE_URL");
     if (!url || !url[0]) {
         url = TR_UPDATE_DEFAULT_URL;
+    }
+    if (!url || !url[0]) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->current, sizeof(out->current), "%s", current_version);
+        return true;
     }
     if (!tr_update_is_safe_url(url)) return false;
 

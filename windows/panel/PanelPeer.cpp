@@ -134,9 +134,12 @@ std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
             sub += L" \u00B7 " + std::to_wstring(*peer.latencyMs) + L" ms";
         }
         if (!stalePeers && peer.networkPath == "wireguard") {
-        if (!sub.empty()) sub += L" \u00B7 ";
-        sub += L"WireGuard";
-    } else if (isRelayed) {
+            if (!sub.empty()) sub += L" \u00B7 ";
+            sub += L"WireGuard";
+        } else if (!stalePeers && peer.networkPath == "lan") {
+            if (!sub.empty()) sub += L" \u00B7 ";
+            sub += L"LAN";
+        } else if (isRelayed) {
             sub += L" \u00B7 " + wide(relayTagOut);
         } else if (isPeerRelay) {
             sub += L" \u00B7 Peer relay";
@@ -149,6 +152,9 @@ std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
     if (!stalePeers && peer.networkPath == "wireguard") {
         if (!sub.empty()) sub += L" \u00B7 ";
         sub += L"WireGuard";
+    } else if (!stalePeers && peer.networkPath == "lan") {
+        if (!sub.empty()) sub += L" \u00B7 ";
+        sub += L"LAN";
     } else if (isRelayed) {
         if (!sub.empty()) sub += L" \u00B7 ";
         sub += wide(relayTagOut);
@@ -167,7 +173,7 @@ RECT peerRelayLinkRect(size_t index) {
         return {};
     if (!peers[index].available || peerIsControlling(peers[index]))
         return {};
-    if (!copiedPeerDns.empty() && copiedPeerDns == peers[index].dns)
+    if (!copiedPeerKey.empty() && copiedPeerKey == peerFeedbackKey(peers[index]))
         return {};
     std::string region;
     if (!peerRelayInfo(peers[index], region))

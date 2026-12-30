@@ -237,16 +237,13 @@ final class HostController {
                 response = buildStatusPayload(req, sessions: sessions, system: system)
             case ("GET", "/api/peers"):
                 guard !req.direct else { throw PlatformError("Tailnet access required.", status: 403) }
-                guard let access, access.online else {
-                    response = [[String: Any]]()
-                    break
-                }
                 let forceRefresh = req.query["refresh"] == "1"
+                let nodes = (access?.online == true) ? (access?.peers ?? []) : []
                 if let peersDiscoverer {
-                    response = try await peersDiscoverer(access.peers, forceRefresh)
+                    response = try await peersDiscoverer(nodes, forceRefresh)
                 } else {
                     response = try await PeerDiscovery.discoverJSONPayload(
-                        nodes: access.peers,
+                        nodes: nodes,
                         forceRefresh: forceRefresh
                     )
                 }

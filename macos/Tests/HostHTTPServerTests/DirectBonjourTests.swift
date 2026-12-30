@@ -183,4 +183,54 @@ final class DirectBonjourTests: XCTestCase {
         advertiser.stop()
         XCTAssertFalse(advertiser.isAdvertising)
     }
+
+    func testDirectNetworkBrowserParseAndMergeOptionA() {
+        let valid = DirectNetworkBrowser.parseCandidate(
+            endpointKey: "Desk._tailremote._tcp.local.",
+            serviceName: "Desk",
+            txt: [
+                "name": "Desk Mac",
+                "os": "macOS",
+                "id": "dev-1",
+                "host": "192.168.1.50",
+                "port": "7444",
+                "scheme": "http",
+            ]
+        )
+        XCTAssertNotNil(valid)
+        XCTAssertEqual(valid?.displayName, "Desk Mac")
+        XCTAssertEqual(valid?.host, "192.168.1.50")
+        XCTAssertEqual(valid?.port, 7444)
+
+        XCTAssertNil(DirectNetworkBrowser.parseCandidate(
+            endpointKey: "Bad._tailremote._tcp.local.",
+            serviceName: "Bad",
+            txt: ["host": "127.0.0.1", "port": "7444", "scheme": "http"]
+        ))
+        XCTAssertNil(DirectNetworkBrowser.parseCandidate(
+            endpointKey: "BadScheme._tailremote._tcp.local.",
+            serviceName: "BadScheme",
+            txt: ["host": "192.168.1.50", "port": "7444", "scheme": "javascript"]
+        ))
+        XCTAssertNil(DirectNetworkBrowser.parseCandidate(
+            endpointKey: "TSOnly._tailremote._tcp.local.",
+            serviceName: "TSOnly",
+            txt: ["url": "https://mac.tail.ts.net:7443"]
+        ))
+
+        let tsOnline = DesktopPeer(id: "ts-1", deviceId: "dev-online", name: "Online TS", available: true, networkPath: "direct")
+        let tsOffline = DesktopPeer(id: "ts-2", deviceId: "dev-offline", name: "Offline TS", available: false)
+        let lanOnlineDup = DesktopPeer(id: "lan:dev-online", deviceId: "DEV-ONLINE", name: "Dup LAN", available: true, networkPath: "lan", url: URL(string: "http://192.168.1.20:7444"))
+        let lanOfflineRecover = DesktopPeer(id: "lan:dev-offline", deviceId: "dev-offline", name: "Recovered LAN", available: true, latencyMs: 3, networkPath: "lan", url: URL(string: "http://192.168.1.21:7444"))
+        let lanPure = DesktopPeer(id: "lan:dev-pure", deviceId: "dev-pure", name: "Pure LAN", available: true, latencyMs: 2, networkPath: "lan", url: URL(string: "http://192.168.1.22:7444"))
+
+        let merged = DirectNetworkBrowser.mergeLanPeers(
+            existing: [tsOnline, tsOffline],
+            lanPeers: [lanOnlineDup, lanOfflineRecover, lanPure]
+        )
+        XCTAssertEqual(merged.count, 3)
+        XCTAssertTrue(merged.contains(where: { $0.id == "ts-1" && $0.networkPath == "direct" }))
+        XCTAssertTrue(merged.contains(where: { $0.id == "lan:dev-offline" && $0.networkPath == "lan" }))
+        XCTAssertTrue(merged.contains(where: { $0.id == "lan:dev-pure" && $0.networkPath == "lan" }))
+    }
 }

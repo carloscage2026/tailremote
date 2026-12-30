@@ -52,6 +52,12 @@ let mbedtlsSSLLib = dtlsServerOnly
     ? "\(mbedtlsPrefix)/lib/libmbedtls_srv.a"
     : "\(mbedtlsPrefix)/lib/libmbedtls.a"
 
+let rawUpdateURL = (ProcessInfo.processInfo.environment["TAILREMOTE_UPDATE_URL"] ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+let escapedUpdateURL = rawUpdateURL
+    .replacingOccurrences(of: "\\", with: "\\\\")
+    .replacingOccurrences(of: "\"", with: "\\\"")
+
 let package = Package(
     name: "TailRemote",
     platforms: [.macOS(.v13)],
@@ -72,8 +78,14 @@ let package = Package(
                 .linkedFramework("CoreFoundation")
             ]
         ),
+        .target(
+            name: "CBuildConfig",
+            cSettings: [
+                .define("TAILREMOTE_UPDATE_URL", to: "\"\(escapedUpdateURL)\"")
+            ]
+        ),
         .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
-        .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
+        .executableTarget(name: "TailRemote", dependencies: ["CBuildConfig", "CTailRTC", "VirtualDisplay"]),
         .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
     ]
 )

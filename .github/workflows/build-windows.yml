@@ -93,8 +93,10 @@ jobs:
       - name: Build unsigned Windows x64 binaries and tests
         id: build
         shell: pwsh
+        env:
+          TAILREMOTE_UPDATE_URL: ${{ vars.TAILREMOTE_UPDATE_URL }}
         run: |
-          $out = (& ./windows/build.ps1 -Architecture x64 -Version "${{ steps.meta.outputs.version }}" -Cache "${{ steps.meta.outputs.cache }}" -UnitTests -HttpTests | Select-Object -Last 1)
+          $out = (& ./windows/build.ps1 -Architecture x64 -Version "${{ steps.meta.outputs.version }}" -UpdateUrl "$env:TAILREMOTE_UPDATE_URL" -Cache "${{ steps.meta.outputs.cache }}" -UnitTests -HttpTests | Select-Object -Last 1)
           if (-not (Test-Path -LiteralPath (Join-Path $out 'TailRemote.exe'))) {
             throw "TailRemote.exe not found in $out"
           }

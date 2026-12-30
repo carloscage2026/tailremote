@@ -261,14 +261,134 @@ void tr_host_peers_stop(tr_host_t *host) {
     host->peer_cache = NULL;
 }
 
+static size_t merge_lan_mdns_peers(tr_host_peer_row_t *rows, size_t row_count,
+                                   size_t max_rows, uint16_t self_direct_port) {
+    char self_dev_id[128] = {0};
+    (void)tr_settings_load_or_create_device_id(self_dev_id, sizeof(self_dev_id));
+    tr_mdns_lan_peer_t lan[16];
+    size_t lan_count = tr_mdns_discover_lan_peers(self_dev_id, self_direct_port, 300, lan, 16);
+    for (size_t i = 0; i < lan_count; ++i) {
+        const tr_mdns_lan_peer_t *lp = &lan[i];
+        bool skip_online = false;
+        size_t replace_idx = max_rows;
+        if (lp->device_id[0]) {
+            for (size_t j = 0; j < row_count; ++j) {
+                if (rows[j].device_id[0] && strcasecmp(rows[j].device_id, lp->device_id) == 0) {
+                    if (rows[j].available) {
+                        skip_online = true;
+                        break;
+                    }
+                    replace_idx = j;
+                }
+            }
+        }
+        if (skip_online) continue;
+
+        tr_host_peer_row_t *dst = NULL;
+        if (replace_idx < row_count) {
+            dst = &rows[replace_idx];
+        } else if (row_count < max_rows) {
+            dst = &rows[row_count++];
+        } else {
+            continue;
+        }
+        memset(dst, 0, sizeof(*dst));
+        if (lp->device_id[0]) {
+            snprintf(dst->id, sizeof(dst->id), "lan:%s", lp->device_id);
+            snprintf(dst->device_id, sizeof(dst->device_id), "%s", lp->device_id);
+        } else {
+            snprintf(dst->id, sizeof(dst->id), "lan:%s:%u", lp->host_ip, (unsigned)lp->port);
+        }
+        snprintf(dst->name, sizeof(dst->name), "%s",
+                 lp->display_name[0] ? lp->display_name : lp->host_ip);
+        snprintf(dst->dns, sizeof(dst->dns), "%s", lp->host_ip);
+        snprintf(dst->os, sizeof(dst->os), "%s", lp->os);
+        snprintf(dst->url, sizeof(dst->url), "%s://%s:%u",
+                 lp->scheme[0] ? lp->scheme : "http", lp->host_ip, (unsigned)lp->port);
+        snprintf(dst->device_type, sizeof(dst->device_type), "%s",
+                 (strcasecmp(lp->os, "ios") == 0 || strcasecmp(lp->os, "android") == 0) ? "phone" : "laptop");
+        dst->available = true;
+        dst->viewing = false;
+        dst->latency_ms = lp->latency_ms;
+        snprintf(dst->network_path, sizeof(dst->network_path), "lan");
+    }
+    return row_count;
+}
+
+static void send_peer_rows_json(tailhttp_conn_t *conn, tr_host_peer_row_t *rows,
+                                size_t row_count, bool complete) {
+    if (row_count > 1) {
+        qsort(rows, row_count, sizeof(rows[0]), compare_peer_rows);
+    }
+    tr_jb_t jb;
+    tr_jb_init(&jb, 512);
+    tr_jb_arr_begin(&jb);
+    for (size_t i = 0; i < row_count; ++i) {
+        const tr_host_peer_row_t *p = &rows[i];
+        tr_jb_obj_begin(&jb);
+        tr_jb_kv_str(&jb, "id", p->id);
+        if (p->device_id[0]) {
+            tr_jb_kv_str(&jb, "deviceId", p->device_id);
+        }
+        tr_jb_kv_str(&jb, "name", p->name);
+        tr_jb_kv_str(&jb, "dns", p->dns);
+        tr_jb_kv_str(&jb, "os", p->os);
+        tr_jb_kv_str(&jb, "url", p->url);
+        tr_jb_kv_str(&jb, "deviceType", p->device_type);
+        tr_jb_kv_bool(&jb, "available", p->available);
+        tr_jb_kv_bool(&jb, "canWake", p->can_wake);
+        tr_jb_kv_bool(&jb, "viewing", p->viewing);
+        if (p->can_wake && p->mac[0]) {
+            tr_jb_kv_str(&jb, "mac", p->mac);
+            tr_jb_kv_str(&jb, "broadcast", p->broadcast);
+            tr_jb_kv_str(&jb, "subnet", p->subnet);
+        }
+        if (p->available && p->latency_ms >= 0) {
+            tr_jb_kv_int(&jb, "latencyMs", p->latency_ms);
+        }
+        if (p->network_path[0]) {
+            tr_jb_kv_str(&jb, "networkPath", p->network_path);
+        }
+        if (p->last_seen[0]) {
+            tr_jb_kv_str(&jb, "lastSeen", p->last_seen);
+        }
+        tr_jb_obj_end(&jb);
+    }
+    tr_jb_arr_end(&jb);
+
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    if (!json) {
+        tailhttp_send_error(conn, 500, "Failed to encode peers.", NULL, false);
+        return;
+    }
+    tailhttp_send_json(conn, 200, json, jlen, complete ? "X-Discovery-Complete: 1\r\n"
+                                                    : "X-Discovery-Complete: 0\r\n");
+    free(json);
+}
+
 void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
     tr_ts_status_t ts = {0};
     pthread_mutex_lock(&host->mu);
+    uint16_t self_direct_port = host->direct_http ? host->direct_port : 0;
     bool copied = tr_ts_status_copy(&ts, &host->ts);
-    if (host->stopping || !copied || !ts.running || !ts.url[0]) {
+    if (host->stopping) {
         tr_ts_status_free(&ts);
         pthread_mutex_unlock(&host->mu);
         tailhttp_send_json(conn, 200, "[]", 2, "X-Discovery-Complete: 1\r\n");
+        return;
+    }
+    if (!copied || !ts.running || !ts.url[0]) {
+        tr_ts_status_free(&ts);
+        pthread_mutex_unlock(&host->mu);
+        tr_host_peer_row_t *lan_rows = calloc(TR_DISCOVERY_MAX_PEERS, sizeof(*lan_rows));
+        if (!lan_rows) {
+            tailhttp_send_error(conn, 500, "Out of memory", NULL, false);
+            return;
+        }
+        size_t lan_count = merge_lan_mdns_peers(lan_rows, 0, TR_DISCOVERY_MAX_PEERS, self_direct_port);
+        send_peer_rows_json(conn, lan_rows, lan_count, true);
+        free(lan_rows);
         return;
     }
     peer_cache_t *cache = host->peer_cache;
@@ -386,54 +506,7 @@ void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     tr_wol_cache_free(wol_cache, wol_count);
     free(wol_cache);
     tr_ts_status_free(&ts);
-    if (row_count > 1) {
-        qsort(rows, row_count, sizeof(rows[0]), compare_peer_rows);
-    }
-
-    tr_jb_t jb;
-    tr_jb_init(&jb, 512);
-    tr_jb_arr_begin(&jb);
-    for (size_t i = 0; i < row_count; ++i) {
-        const tr_host_peer_row_t *p = &rows[i];
-        tr_jb_obj_begin(&jb);
-        tr_jb_kv_str(&jb, "id", p->id);
-        if (p->device_id[0]) {
-            tr_jb_kv_str(&jb, "deviceId", p->device_id);
-        }
-        tr_jb_kv_str(&jb, "name", p->name);
-        tr_jb_kv_str(&jb, "dns", p->dns);
-        tr_jb_kv_str(&jb, "os", p->os);
-        tr_jb_kv_str(&jb, "url", p->url);
-        tr_jb_kv_str(&jb, "deviceType", p->device_type);
-        tr_jb_kv_bool(&jb, "available", p->available);
-        tr_jb_kv_bool(&jb, "canWake", p->can_wake);
-        tr_jb_kv_bool(&jb, "viewing", p->viewing);
-        if (p->can_wake && p->mac[0]) {
-            tr_jb_kv_str(&jb, "mac", p->mac);
-            tr_jb_kv_str(&jb, "broadcast", p->broadcast);
-            tr_jb_kv_str(&jb, "subnet", p->subnet);
-        }
-        if (p->available && p->latency_ms >= 0) {
-            tr_jb_kv_int(&jb, "latencyMs", p->latency_ms);
-        }
-        if (p->network_path[0]) {
-            tr_jb_kv_str(&jb, "networkPath", p->network_path);
-        }
-        if (p->last_seen[0]) {
-            tr_jb_kv_str(&jb, "lastSeen", p->last_seen);
-        }
-        tr_jb_obj_end(&jb);
-    }
-    tr_jb_arr_end(&jb);
-
-    size_t jlen = 0;
-    char *json = tr_jb_take(&jb, &jlen);
+    row_count = merge_lan_mdns_peers(rows, row_count, TR_DISCOVERY_MAX_PEERS, self_direct_port);
+    send_peer_rows_json(conn, rows, row_count, complete);
     free(rows);
-    if (!json) {
-        tailhttp_send_error(conn, 500, "Failed to encode peers.", NULL, false);
-        return;
-    }
-    tailhttp_send_json(conn, 200, json, jlen, complete ? "X-Discovery-Complete: 1\r\n"
-                                                    : "X-Discovery-Complete: 0\r\n");
-    free(json);
 }

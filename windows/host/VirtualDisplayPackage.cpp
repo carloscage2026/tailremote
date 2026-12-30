@@ -146,7 +146,8 @@ DriverSpec mergeRemoteDriverManifest(const DriverSpec& pinned, std::string_view 
 DriverSpec resolveDriverSpec() {
     auto spec = pinnedDriverSpec();
     std::string body;
-    if (httpGetString(updater::kManifestUrl, body, 3000)) {
+    if (updater::kManifestUrl && updater::kManifestUrl[0] != L'\0' &&
+        httpGetString(updater::kManifestUrl, body, 3000)) {
         spec = mergeRemoteDriverManifest(spec, body);
     }
     return spec;

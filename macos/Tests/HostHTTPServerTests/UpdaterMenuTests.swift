@@ -87,6 +87,7 @@ final class StubUpdaterURLProtocol: URLProtocol, @unchecked Sendable {
 
 @MainActor
 final class UpdaterMenuTests: XCTestCase {
+    private static let testManifestURL = URL(string: "https://updates.example.test/latest.json")!
     private static var didFinishLaunching = false
     private var delegate: AppDelegate!
     private var updater: AppUpdater!
@@ -113,6 +114,7 @@ final class UpdaterMenuTests: XCTestCase {
         defaultExecutableURL = defaultApp.appendingPathComponent("Contents/MacOS/TailRemote")
         let execURL = defaultExecutableURL!
         updater = AppUpdater(
+            manifestURL: Self.testManifestURL,
             makeSessionConfiguration: {
                 let config = URLSessionConfiguration.ephemeral
                 config.protocolClasses = [StubUpdaterURLProtocol.self]
@@ -189,6 +191,7 @@ final class UpdaterMenuTests: XCTestCase {
 
     func makeTestUpdater(executableURL: URL?) -> AppUpdater {
         AppUpdater(
+            manifestURL: Self.testManifestURL,
             makeSessionConfiguration: {
                 let config = URLSessionConfiguration.ephemeral
                 config.protocolClasses = [StubUpdaterURLProtocol.self]
@@ -304,7 +307,7 @@ final class UpdaterMenuTests: XCTestCase {
 
     func testMenuUpdateAvailableStartsInstallAndShowsProgress() async throws {
         let version = "99.0.0"
-        let manifestURL = AppUpdater.manifestURL
+        let manifestURL = Self.testManifestURL
         let manifestData = manifestJSON(version: version)
         let downloadStarted = Locked(false)
         let releaseDownload = DispatchSemaphore(value: 0)
@@ -427,7 +430,7 @@ final class UpdaterMenuTests: XCTestCase {
 
     func testMenuClickDuringInFlightDownloadReopensWindowWithoutDuplicateDownload() async throws {
         let version = "99.2.0"
-        let manifestURL = AppUpdater.manifestURL
+        let manifestURL = Self.testManifestURL
         let manifestData = manifestJSON(version: version)
         let downloadCount = Locked(0)
         let downloadStarted = Locked(false)

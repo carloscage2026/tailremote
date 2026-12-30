@@ -1,4 +1,5 @@
 #include "tr_panel_internal.h"
+#include "mdns/tr_mdns.h"
 #include "tr_json.h"
 #include "util/tr_curl.h"
 
@@ -47,6 +48,56 @@ typedef struct {
     char probe_url[340];
 } tr_probe_meta_t;
 
+static size_t append_panel_lan_peers(tr_panel_peer_t *out_peers, size_t out_count, size_t max_peers) {
+    char self_dev_id[128] = {0};
+    (void)tr_settings_load_or_create_device_id(self_dev_id, sizeof(self_dev_id));
+    tr_mdns_lan_peer_t lan[16];
+    size_t lan_count = tr_mdns_discover_lan_peers(self_dev_id, 0, 300, lan, 16);
+    for (size_t i = 0; i < lan_count; ++i) {
+        const tr_mdns_lan_peer_t *lp = &lan[i];
+        bool skip_online = false;
+        size_t replace_idx = max_peers;
+        if (lp->device_id[0]) {
+            for (size_t j = 0; j < out_count; ++j) {
+                if (out_peers[j].device_id[0] && strcasecmp(out_peers[j].device_id, lp->device_id) == 0) {
+                    if (out_peers[j].online) {
+                        skip_online = true;
+                        break;
+                    }
+                    replace_idx = j;
+                }
+            }
+        }
+        if (skip_online) continue;
+        tr_panel_peer_t *dst = NULL;
+        if (replace_idx < out_count) {
+            dst = &out_peers[replace_idx];
+        } else if (out_count < max_peers) {
+            dst = &out_peers[out_count++];
+        } else {
+            continue;
+        }
+        memset(dst, 0, sizeof(*dst));
+        if (lp->device_id[0]) {
+            snprintf(dst->id, sizeof(dst->id), "lan:%s", lp->device_id);
+            snprintf(dst->device_id, sizeof(dst->device_id), "%s", lp->device_id);
+        } else {
+            snprintf(dst->id, sizeof(dst->id), "lan:%s:%u", lp->host_ip, (unsigned)lp->port);
+        }
+        snprintf(dst->hostname, sizeof(dst->hostname), "%s",
+                 lp->display_name[0] ? lp->display_name : lp->host_ip);
+        snprintf(dst->dns, sizeof(dst->dns), "%s", lp->host_ip);
+        snprintf(dst->ipv4, sizeof(dst->ipv4), "%s", lp->host_ip);
+        snprintf(dst->url, sizeof(dst->url), "%s://%s:%u",
+                 lp->scheme[0] ? lp->scheme : "http", lp->host_ip, (unsigned)lp->port);
+        dst->online = true;
+        dst->is_lan = true;
+        dst->is_desktop = (strcasecmp(lp->os, "ios") != 0 && strcasecmp(lp->os, "android") != 0);
+        dst->latency_ms = lp->latency_ms;
+    }
+    return out_count;
+}
+
 static size_t probe_peers_discover(atomic_bool *stop_flag,
                                    tr_panel_peer_t *out_peers, size_t max_peers) {
     if (!out_peers || max_peers == 0) return 0;
@@ -54,7 +105,12 @@ static size_t probe_peers_discover(atomic_bool *stop_flag,
     tr_ts_status_t ts = {0};
     if (tr_tailscale_query(&ts, TR_TS_DEFAULT_HTTPS_PORT) != 0) {
         tr_ts_status_free(&ts);
-        return 0;
+        if (stop_flag && atomic_load(stop_flag)) return 0;
+        size_t lan_only = append_panel_lan_peers(out_peers, 0, max_peers);
+        if (lan_only > 1) {
+            qsort(out_peers, lan_only, sizeof(tr_panel_peer_t), compare_panel_peers);
+        }
+        return lan_only;
     }
 
     tr_wol_cached_peer_t *wol_updates = calloc(ts.peer_count, sizeof(*wol_updates));
@@ -130,12 +186,16 @@ static size_t probe_peers_discover(atomic_bool *stop_flag,
         }
 
         const char *name = tr_jv_str(tr_jv_get(root, "name"), "");
+        const char *dev_id = tr_jv_str(tr_jv_get(root, "deviceId"), "");
         const char *dev_type = tr_jv_str(tr_jv_get(root, "deviceType"), "desktop");
         bool viewing = tr_jv_bool(tr_jv_get(root, "viewing"), false);
 
         tr_panel_peer_t *dst = &out_peers[out_count++];
         memset(dst, 0, sizeof(*dst));
         snprintf(dst->id, sizeof(dst->id), "%s", m->ts_peer.id);
+        if (dev_id[0]) {
+            snprintf(dst->device_id, sizeof(dst->device_id), "%s", dev_id);
+        }
         tr_tailscale_resolve_peer_name(name, m->ts_peer.dns, m->ts_peer.hostname,
                                        dst->hostname, sizeof(dst->hostname));
         snprintf(dst->dns, sizeof(dst->dns), "%s", m->ts_peer.dns);
@@ -258,8 +318,15 @@ static size_t probe_peers_discover(atomic_bool *stop_flag,
         }
         dst->can_wake = (dst->wol_lan_count > 0);
         dst->is_desktop = (strcasecmp(cached->device_type, "laptop") != 0);
+        if (cached->device_id[0]) {
+            snprintf(dst->device_id, sizeof(dst->device_id), "%s", cached->device_id);
+        }
         dst->latency_ms = -1;
         dst->last_seen_epoch = tp->last_seen_epoch;
+    }
+
+    if (!stop_flag || !atomic_load(stop_flag)) {
+        out_count = append_panel_lan_peers(out_peers, out_count, max_peers);
     }
 
     if (out_count > 1) {
@@ -277,6 +344,7 @@ static bool panel_peer_visible_equal(const tr_panel_peer_t *a, const tr_panel_pe
            a->incoming == b->incoming &&
            a->is_relayed == b->is_relayed &&
            a->is_peer_relay == b->is_peer_relay &&
+           a->is_lan == b->is_lan &&
            a->can_wake == b->can_wake &&
            a->is_desktop == b->is_desktop &&
            a->latency_ms == b->latency_ms &&

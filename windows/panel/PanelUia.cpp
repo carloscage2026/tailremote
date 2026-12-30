@@ -54,7 +54,7 @@ std::wstring automationIdFor(int id) {
     default: break;
     }
     if (id >= FirstPeer && size_t(id - FirstPeer) < peers.size()) {
-        return L"Peer:" + peers[id - FirstPeer].dns;
+        return L"Peer:" + peerFeedbackKey(peers[id - FirstPeer]);
     }
     return L"Control" + std::to_wstring(id);
 }
@@ -237,7 +237,7 @@ class PanelItemProvider final : public IRawElementProviderSimple,
 public:
     static PanelItemProvider *create(PanelRootProvider *root, int id) {
         if (id >= FirstPeer && size_t(id - FirstPeer) < peers.size()) {
-            return new PanelItemProvider(root, FirstPeer, peers[id - FirstPeer].dns);
+            return new PanelItemProvider(root, FirstPeer, peerFeedbackKey(peers[id - FirstPeer]));
         }
         return new PanelItemProvider(root, id, {});
     }

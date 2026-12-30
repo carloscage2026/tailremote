@@ -223,8 +223,8 @@ static void drawControl(int id) {
         const bool isOffline = !peer.available;
         const bool isControlling = !isOffline && !stalePeers && peerIsControlling(peer);
         const bool isViewing = !isOffline && !stalePeers && peer.viewing && !isControlling;
-        const bool isCopied = !copiedPeerDns.empty() && copiedPeerDns == peer.dns;
         const std::wstring fbKey = peerFeedbackKey(peer);
+        const bool isCopied = !copiedPeerKey.empty() && copiedPeerKey == fbKey;
         const auto fbIt = peerWakeFeedback.find(fbKey);
         const bool hasWakeFeedback = isOffline && fbIt != peerWakeFeedback.end() && GetTickCount64() < fbIt->second.expiresAt;
         const bool hasAction = !isOffline || peer.canWake;
@@ -328,7 +328,7 @@ static void drawControl(int id) {
         }
 
         if (hasAction) {
-            const bool isConnecting = isOffline ? (wakingPeers.count(fbKey) != 0) : isPeerConnecting(peers[index].dns);
+            const bool isConnecting = isOffline ? (wakingPeers.count(fbKey) != 0) : isPeerConnecting(fbKey);
             const bool secondaryBtn = isViewing || isOffline;
             COLORREF btnFg = secondaryBtn ? ink : accentText;
             if (secondaryBtn) {
