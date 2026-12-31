@@ -1,5 +1,6 @@
 #pragma once
 #include "DirectNetwork.h"
+#include "direct/DirectAuth.h"
 #include "mdns/DirectMdnsBrowser.h"
 #include "wireguard/WgConfig.h"
 #include "wireguard/WgRuntime.h"
@@ -28,9 +29,10 @@ struct Active {
     std::string owner, clientId;
     std::vector<std::string> hostIPs;
     bool direct = false;
+    std::shared_ptr<Session> session;
+    std::string peerIp;
     TransportMode mode = TransportMode::Tailnet;
     uint16_t wgRtcPort = 0;
-    std::shared_ptr<Session> session;
 };
 using SessionMap = tv::FlatMap<std::string, Active>;
 struct AuthFailures {
@@ -63,11 +65,16 @@ struct HostState {
     std::string lastSessionErrorCode;
     uint64_t lastSessionErrorAtMs = 0;
     std::string lastVddInstallError;
-    AuthFailures authFailures;
+    AuthFailures authFailures, pairRequests;
+    DirectAuth auth;
     Rtc rtc;
     Transfer transfer;
     updater::RemoteManager updaterMgr;
     SessionMap sessions;
+    SessionMap::iterator endSession(SessionMap::iterator i) {
+        if (i->second.direct) auth.end(i->second.owner, i->first);
+        return sessions.erase(i);
+    }
     bool restorePending = false;
     std::optional<std::chrono::steady_clock::time_point> idleSince;
     std::function<bool(const Req&)> local;
@@ -110,7 +117,9 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s);
 JsonDoc parseBody(const std::string& text);
 std::string peerIP(const Req& req);
 std::string directPeerIP(const Req& req);
-bool isDirectCookieValid(const Req& req, const std::string& token);
+bool authorizedLocked(const HostState& state, const Req& req);
+void registerApprovalRoutes(http::Server& server, HostState& state);
+bool checkBodyLimit(const Req& r, Res& res);
 void registerTailnetAuth(http::Server& server, HostState& state);
 void registerDirectAuth(http::Server& srv, HostState& state);
 void registerWireGuardAuth(http::Server& srv, HostState& state);

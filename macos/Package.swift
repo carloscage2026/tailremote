@@ -84,8 +84,9 @@ let package = Package(
                 .define("TAILREMOTE_UPDATE_URL", to: "\"\(escapedUpdateURL)\"")
             ]
         ),
+        .target(name: "CTailVision", cSettings: [.unsafeFlags(["-std=c11", "-ffp-contract=off"])]),
         .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
-        .executableTarget(name: "TailRemote", dependencies: ["CBuildConfig", "CTailRTC", "VirtualDisplay"]),
+        .executableTarget(name: "TailRemote", dependencies: ["CBuildConfig", "CTailRTC", "CTailVision", "VirtualDisplay"]),
         .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
     ]
 )

@@ -93,6 +93,8 @@ void printHelp() {
         "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct rotate-token     Generate a new Direct Network passcode\n"
+        "  tailremote direct trusted          List trusted devices\n"
+        "  tailremote direct revoke ID        Revoke a trusted device\n"
         "  tailremote wg <subcommand>         Manage built-in app-only WireGuard mesh\n"
         "                                     (init | on | off | status | import <file> |\n"
         "                                      export [--private | --peer-snippet] |\n"
@@ -198,13 +200,24 @@ std::optional<int> intFlag(const std::string& name, const std::vector<std::strin
 
 int runDirect(const std::vector<std::string>& args) {
     if (args.size() < 3) {
-        return fail("Usage: tailremote direct on [--port N] | off | rotate-token");
+        return fail("Usage: tailremote direct on [--port N] | off | rotate-token | trusted | revoke ID");
     }
     const std::string& action = args[2];
     auto payloadDoc = MutJsonDoc::object();
     std::optional<bool> setEnabled;
     std::optional<int> setPort;
     bool rotateToken = false;
+    if (action == "trusted" || action == "revoke") {
+        bool remove = action == "revoke";
+        if (remove && (args.size() != 4 || !settings::isValidLocalKey(args[3])))
+            return fail("Usage: tailremote direct revoke ID");
+        std::wstring path = L"/api/direct/credentials";
+        if (remove) path += L"/" + i18n::toWide(args[3]);
+        auto result = localApi(remove ? L"DELETE" : L"GET", path.c_str());
+        if (result.status != 200) return fail("Could not access trusted device.");
+        if (!remove) std::puts(result.body.c_str());
+        return 0;
+    }
     if (action == "on") {
         setEnabled = true;
         payloadDoc.root().set("enabled", true);

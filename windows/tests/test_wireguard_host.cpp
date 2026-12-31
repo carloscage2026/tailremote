@@ -218,7 +218,7 @@ int testTwoNodeE2E() {
     stateB.wgCfg = cfgB;
     stateB.sessions.emplace(
         "00000000-0000-0000-0000-000000000001",
-        host_detail::Active{"other-owner", "", {}, false, host_detail::TransportMode::WireGuard, 0, nullptr});
+        host_detail::Active{"other-owner", "", {}, false, nullptr, "", host_detail::TransportMode::WireGuard, 0});
     http::Server srvB;
     CHECK(srvB.wsaOk(), "srvB wsaOk");
     host_detail::registerWireGuardAuth(srvB, stateB);

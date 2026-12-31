@@ -3,6 +3,7 @@
 #include "cli/Cli.h"
 #include "Firewall.h"
 #include "Host.h"
+#include "direct/PairTray.h"
 #include "I18n.h"
 #include "Json.h"
 #include "Log.h"
@@ -559,6 +560,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     int result = 0;
     std::thread host;
     std::thread bridge;
+    std::thread pairTray([] { tv::runPairTray(quitting, trayApiPort()); });
     std::thread updatePoller(pollUpdateStateLoop);
     if (serviceMode) bridge = std::thread(tv::runWgcTrayBridgeServer, std::cref(quitting));
     if (!serviceMode) {
@@ -615,6 +617,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     if (stopEvent) SetEvent(stopEvent);
     if (serviceStartup.joinable()) serviceStartup.join();
     finishClosingPanelForQuit();
+    pairTray.join();
     if (updatePoller.joinable()) updatePoller.join();
     if (bridge.joinable()) bridge.join();
     if (host.joinable()) host.join();
